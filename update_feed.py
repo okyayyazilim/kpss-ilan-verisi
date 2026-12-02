@@ -19,7 +19,7 @@ TURKEY = dt.timezone(dt.timedelta(hours=3))
 POLICE = "Polis Akademisi"
 GAZETTE = "Resmî Gazete"
 BIK = "ilan.gov.tr · Basın İlan Kurumu"
-POLICE_LIST = "https://www.pa.edu.tr/Content/DuyuruListele?Adet=30&DilKodu=1"
+POLICE_LIST_PATH = "/Content/DuyuruListele?Adet=30&DilKodu=1"
 BIK_LIST = "https://www.ilan.gov.tr/ilan/kategori/8/kamu-akademik-personel?aci=16&currentPage=0"
 LEVELS = {
     "herhangi bir lisans programindan mezun olmak": "LISANS",
@@ -37,9 +37,10 @@ def fetch(address, maximum=2_000_000):
     executable = (Path(os.environ["SystemRoot"]) / "System32" / "curl.exe") if os.name == "nt" else "curl"
     result = subprocess.run(
         [str(executable), "--fail", "--silent", "--show-error", "--proto", "=https",
-         "--connect-timeout", "10", "--max-time", "22", "--max-filesize", str(maximum),
+         "--connect-timeout", "10", "--max-time", "22", "--retry", "1", "--retry-max-time", "30",
+         "--max-filesize", str(maximum),
          "--user-agent", "KPSSSayaci (Kamu Ilanlari)", address],
-        capture_output=True, timeout=25, check=False,
+        capture_output=True, timeout=48, check=False,
     )
     if result.returncode != 0:
         raise ValueError(result.stderr.decode(errors="replace").strip()[:280])
@@ -88,9 +89,17 @@ def hiring(title):
 
 
 def police(today):
-    payload = json.loads(fetch(POLICE_LIST))
-    if payload["sonuc"] != "success":
-        raise ValueError("Polis Akademisi duyuru verisi alınamadı")
+    errors = []
+    for host in ("www.pa.edu.tr", "pa.edu.tr"):
+        try:
+            payload = json.loads(fetch(f"https://{host}{POLICE_LIST_PATH}"))
+            if payload["sonuc"] != "success":
+                raise ValueError("Polis Akademisi duyuru verisi alınamadı")
+            break
+        except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+            errors.append(str(error))
+    else:
+        raise ValueError(" / ".join(errors))
     rows = payload["data"]
     for _ in range(2):
         if isinstance(rows, str):
