@@ -1,0 +1,7 @@
+# KPSS Sayacı kamu ilanı akışı
+
+Bu depo, KPSS Sayacı'nın tamamlayıcı ilan akışını yayımlar. Günlük iş Türkiye saatiyle 09.17'de başlatılmak üzere planlanmıştır. İlk taramayı **Actions → Kamu ilanlarını güncelle → Run workflow** ile de çalıştırabilirsiniz.
+
+Tarayıcı, Polis Akademisi'nin kamuya açık duyuru listesini ve Resmî Gazete'nin çeşitli ilanlar bölümündeki PDF eklerini okur. ilan.gov.tr kategori yanıtında doğrudan ilan bağlantısı bulunursa kayıtları işler. Erişilemeyen veya okunamayan kaynaklar için `ilanlar.json` son başarılı kontrol zamanını saklar ve eksik kontrolü işaretler. Dosyada ilan başlığı, tarih, doğrulanabilen mezuniyet şartı ve resmî bağlantı bulunur.
+
+Android derlemesinde `kpssPublicJobRepository` Gradle özelliğine `hesap/depo` değerini girin. Uygulama deponun `main` dalındaki `ilanlar.json` dosyasını okur.

@@ -1,0 +1,41 @@
+name: Kamu ilanlarını güncelle
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+      timezone: Europe/Istanbul
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - update_feed.py
+      - requirements.txt
+      - .github/workflows/ilan-taramasi.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kamu-ilanlari
+  cancel-in-progress: false
+
+jobs:
+  tara:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - name: PDF okuyucuyu kur
+        run: python -m pip install -r requirements.txt
+      - name: İlan akışını oluştur
+        run: python update_feed.py
+      - name: Güncel akışı yayımla
+        shell: pwsh
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- ilanlar.json
+          git commit -m 'Günlük kamu ilanı akışını güncelle'
+          git push origin HEAD:main
