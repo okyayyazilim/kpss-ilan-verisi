@@ -127,14 +127,18 @@ class Word:
     confidence: float
 
 
-def recognize_cells(tsv, boxes):
-    assignments = defaultdict(list)
+def ocr_words(tsv):
     for row in csv.reader(StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE):
         if len(row) < 12 or row[0] != "5" or not row[11].strip():
             continue
         word = Word(row[11], int(row[6]), int(row[7]), int(row[8]), int(row[9]), float(row[10]))
-        if word.confidence < 0:
-            continue
+        if word.confidence >= 0:
+            yield word
+
+
+def recognize_cells(tsv, boxes):
+    assignments = defaultdict(list)
+    for word in ocr_words(tsv):
         for row_index, line in enumerate(boxes):
             for column, (left, top, right, bottom) in enumerate(line):
                 if (left - 1 <= word.x and word.x + word.width <= right + 1

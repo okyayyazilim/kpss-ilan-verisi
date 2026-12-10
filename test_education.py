@@ -7,7 +7,8 @@ from gazette_pdf import (
     application_times, column_positions, labelled_positions, scanned_table_positions, scoped_positions,
     table_header, table_positions, verified_positions,
 )
-from raster_table import recognize_cells, ruled_grids, table_image
+from raster_table import Word, recognize_cells, ruled_grids, table_image
+from spatial_table import recover_rows, spatial_rows
 from update_feed import CATALOG, TURKEY, set_deadlines
 
 
@@ -132,6 +133,36 @@ class GraduationMatchingTest(unittest.TestCase):
                          word("Hemşirelik", 2, 2)])
         self.assertEqual([["", "Mühendis", "Bilgisayar"], ["", "Hemşire", "Hemşirelik"]],
                          recognize_cells(tsv, boxes)[1:])
+
+    def test_borderless_rows_use_geometry_before_matching_degrees(self):
+        def word(text, x, y, width):
+            return Word(text, x, y, width, 10, 100)
+
+        words = [
+            word("Ünvanı", 45, 15, 42), word("Adet", 120, 15, 20),
+            word("Özel", 190, 15, 22), word("Şartlar", 216, 15, 36),
+            word("Mühendis", 40, 47, 63), word("1", 128, 47, 6),
+            word("Bilgisayar Mühendisliği lisans", 175, 40, 156),
+            word("programından mezun olmak.", 175, 54, 140),
+            word("Hemşire", 43, 77, 55), word("2", 128, 77, 6),
+            word("Hemşirelik lisans", 175, 70, 119),
+            word("mezunu olmak.", 175, 84, 88),
+        ]
+        rows, layouts = spatial_rows(words)
+        self.assertEqual(["Mühendis", "Hemşire"], [title for _, title, _ in rows])
+        self.assertIn("3124", self.catalog.requirement(rows[0][2]).programs)
+        self.assertIn("3204", self.catalog.requirement(rows[1][2]).programs)
+        # An anchor that is neither centered nor aligned cannot take the other row's education text.
+        shifted = [word("1", 128, 59, 6) if item.text == "1" else item for item in words[4:]]
+        self.assertEqual([], recover_rows(shifted, layouts[0], 10))
+
+    def test_explicit_first_degree_stays_separate_from_later_degrees(self):
+        rule = self.catalog.requirement(
+            "Lisans derecesini Psikoloji, Yüksek Lisans derecesini Klinik Psikoloji ve "
+            "Doktora derecesini Psikoloji ana bilim dallarından almış olmak."
+        )
+        self.assertEqual(("3286",), rule.programs)
+        self.assertIsNone(self.catalog.requirement("Psikoloji alanında doktora derecesi almış olmak."))
 
     def test_deadline_activates_when_applications_open(self):
         start, end = application_times(

@@ -29,8 +29,8 @@ GENERAL = {
 EDUCATION_CODES = {"2001": "ORTAOGRETIM", "3001": "ON_LISANS", "4001": "LISANS"}
 DEGREE = r"(?P<degree>on ?lisans|lisans)"
 NAMES = r"(?P<names>[^;:]+?)"
-PROGRAM = r"(?:programindan|programlarinin (?:herhangi )?birinden|bolumunden|bolumlerinden (?:herhangi )?birinden)"
-BRANCH = r"(?:bolumunden|bolumlerinden (?:herhangi )?birinden|bolumlerinin (?:herhangi )?birinden|alanindan)"
+PROGRAM = r"(?:programindan|programlarin(?:in|dan) (?:herhangi )?birinden|bolumunden|bolumlerinden (?:herhangi )?birinden)"
+BRANCH = r"(?:bolumunden|bolumlerinden (?:herhangi )?birinden|bolumlerinin (?:herhangi )?birinden|alanindan|alaninda)"
 EQUIVALENT = (
     r"(?: (?:veya|ya da) (?:buna|bunlara) denkligi yuksekogretim kurulu(?:nca| tarafindan)"
     r" (?:onaylanmis|kabul edilmis) yurt ici veya yurt disi programlardan)?"
@@ -42,11 +42,16 @@ NAMED = tuple(map(re.compile, (
     rf"{DEGREE} duzeyinde egitim veren (?:(?:universitelerin|kurumlarin|fakultelerin) )?{NAMES} {PROGRAM}{EQUIVALENT} mezun olmak",
     rf"yuksekogrenim kurumlarina bagli {DEGREE} programlarindan,? {NAMES} {PROGRAM}{EQUIVALENT} mezun olmak",
     rf"{DEGREE} derecesini {NAMES} alaninda almis olmak",
+    rf"{DEGREE} egitimini {NAMES} alanlarindan birinde tamamlamis olmak",
 )))
 SAME_FIELD_DEGREES = tuple(map(re.compile, (
-    rf"lisans(?:, yuksek lisans ve doktora| ve lisansustu) egitim(?:ini|lerini) {NAMES} alaninda (?:tamamlamis|yapmis)(?: ve docent unvanini almis)? olmak",
-    rf"{NAMES} alaninda lisans, yuksek lisans ve doktora (?:tamamlamis|yapmis) olmak",
+    rf"lisans(?:, yuksek lisans ve doktora| ve lisansustu) (?:egitim(?:ini|lerini)|derecelerini) {NAMES} (?:bilim )?alaninda (?:tamamlamis|yapmis|almis)(?: ve docent unvanini almis)? olmak",
+    rf"{NAMES} alaninda lisans(?:, yuksek lisans ve doktora| ve (?:tezli )?yuksek lisans) (?:egitimini )?(?:tamamlamis|yapmis) olmak",
 )))
+DEGREES_BY_FIELD = re.compile(
+    rf"lisans derecesini {NAMES}, yuksek lisans derecesini [^,]+? ve doktora derecesini [^,]+? "
+    r"(?:alaninda|ana bilim dallarindan|alanlarinda) almis olmak"
+)
 SECONDARY_AREAS = re.compile(
     rf"(?:orta ?ogretim(?: lise(?: ve dengi)?)?|meslek lisesi) kurumlarinin {NAMES} "
     r"(?:alanindan|alani ve dallarindan|alanlarinin (?:herhangi )?birinden|alani ve dallarinin (?:herhangi )?birinden) mezun olmak"
@@ -73,12 +78,20 @@ class Catalog:
     def requirement(self, text, level_hint=None):
         requirements = set()
         text = re.sub(r"(?i)\b(fakültelerin|programlarından|bölümlerinden|kurumlarının)\s*;", r"\1 ", text)
-        text = re.sub(r"(?i)\bmezunu\s+olup\s*,", "mezunu olmak. ", text)
+        text = re.sub(
+            r"(?i)\b(mezunu?)\s+olup\s*(?:,|(?=alanında\b|ilgili\s+alanda\b|bu\s+alanda\b))",
+            r"\1 olmak. ", text,
+        )
+        text = re.sub(r"(?i)\b(mezunu?\s+olmak)\s+ve\s+(?=bu\s+alan)", r"\1. ", text)
         for clause in CLAUSE_BREAK.split(text):
             normalized = ", ".join(fold(part) for part in clause.strip().strip(" ,;:").split(","))
             normalized = PREFIX.sub("", normalized)
             # A following condition can stay in the same cell. An alternative must stay in the clause.
-            normalized = re.split(r", (?=(?:kpss|20\d{2} yili|en az|adaylarin|b sinifi)\b)", normalized, maxsplit=1)[0]
+            split = re.split(r"(?<=olmak), (?!(?:veya|ya da)\b)", normalized, maxsplit=1)
+            if len(split) == 2:
+                rest = re.sub(r"\byuksek lisans\w*", "", split[1])
+                if not re.search(r"\b(?:lisans|onlisans|ortaogretim|lise|mezunu|mezuniyet)\b", rest):
+                    normalized = split[0]
             rule = self._clause(normalized, level_hint)
             if rule:
                 requirements.add(rule)
@@ -89,6 +102,9 @@ class Catalog:
         return None
 
     def _clause(self, clause, level_hint):
+        split = DEGREES_BY_FIELD.fullmatch(clause)
+        if split:
+            return self._named("LISANS", split["names"])
         for pattern in SAME_FIELD_DEGREES:
             match = pattern.fullmatch(clause)
             if match:

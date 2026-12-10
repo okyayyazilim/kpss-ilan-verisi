@@ -18,7 +18,8 @@ from pypdf import PdfReader
 from PIL import Image, ImageOps
 
 from education import fold
-from raster_table import recognize_cells, ruled_grids, table_image
+from raster_table import Word, ocr_words, recognize_cells, ruled_grids, table_image
+from spatial_table import spatial_rows
 
 
 PDFIUM_LOCK = threading.Lock()
@@ -49,6 +50,12 @@ ROLE_TITLE = re.compile(
     r"\b(?:muhendis(?:i)?|memur(?:u)?|tekniker(?:i)?|teknisyen(?:i)?|personel(?:i)?|hemsire|veteriner|avukat|zabita|isci|"
     r"gorevlisi|uzman|psikolog|diyetisyen|sehir plancisi|istatistikci|ogretim uyesi|ars gor|ogr gor|"
     r"profesor|docent|laborant|tabibi|eczaci|fizyoterapist|isletmeni|ebe|biolog|biyolog)\b"
+)
+SPATIAL_TITLE = re.compile(
+    r"(?:(?:dr )?(?:ogr|ogretim) uyesi|doktor ogretim uyesi|(?:ars gor|arastirma gorevlisi)|"
+    r"(?:ogr gor|ogretim gorevlisi)(?: ders vermekle gorevli| ders verecek| uygulamali birim)?|"
+    r"prof(?: dr)?|profesor|doc(?: dr)?|docent|tekniker|teknisyen|zabita memuru|buro personeli|muhendis|hemsire|"
+    r"destek personeli|avukat|psikolog|saglik teknikeri|mufettis yardimcisi|uzman yardimcisi)"
 )
 TEXT_BULLET = re.compile(r"(?m)^[ \t]*(?:[a-zçğıöşü][.)-]|[-•–])", re.IGNORECASE)
 SECTION_HEADING = re.compile(
@@ -234,6 +241,7 @@ class Document:
         previous = []
         section = ""
         raster = []
+        spatial = []
         with pdfplumber.open(io.BytesIO(self.raw)) as tables:
             for index in range(len(self.pages)):
                 page, layouts = index + 1, []
@@ -263,6 +271,17 @@ class Document:
                 positions.extend(labelled_positions(source, index + 1, method))
                 positions_for_section, section = scoped_positions(source, index + 1, method, section)
                 positions.extend(positions_for_section)
+                if index in self.images:
+                    result = self.ocr_pages.get(index)
+                    words = list(ocr_words(result.get("tsv") or "")) if result else []
+                else:
+                    words = [Word(word["text"], word["x0"], word["top"], word["x1"] - word["x0"],
+                                  word["bottom"] - word["top"], 100)
+                             for word in tables.pages[index].extract_words(x_tolerance=1.8, y_tolerance=2.2)]
+                recovered, spatial = spatial_rows(words, spatial)
+                if len(positions) == count:
+                    positions.extend(Position(f"position-{page}-{anchor}", title, conditions, page, "spatial")
+                                     for anchor, title, conditions in recovered if SPATIAL_TITLE.fullmatch(fold(title)))
                 if len(positions) == count and (index in self.images or likely_digital_table(source)):
                     raster.append(index)
         if ocr is not None:
