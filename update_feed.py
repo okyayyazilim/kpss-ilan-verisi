@@ -364,6 +364,11 @@ def enrichment(job, document, catalog, ocr, llm=None):
 
 def enrich_gazette(jobs, checked, ocr, documents, pdfs=None, llm=None, recent_cutoff=""):
     catalog = Catalog(CATALOG)
+    verified_roots = {
+        ":".join(row["id"].split(":")[:2])
+        for row in jobs.values()
+        if row.get("allPrograms") or row.get("programs")
+    }
     inputs = []
     seen_names = set()
     for job in sorted(jobs.values(), key=lambda j: (j.get("day", ""), j.get("id", "")), reverse=True):
@@ -379,7 +384,7 @@ def enrich_gazette(jobs, checked, ocr, documents, pdfs=None, llm=None, recent_cu
         elif (
             llm is not None and llm.enabled
             and job.get("kpss", True)
-            and not (job.get("allPrograms") or job.get("programs"))
+            and job["id"] not in verified_roots
             and job["id"] not in llm.checked
             and (not recent_cutoff or job.get("day", "") >= recent_cutoff)
             and len([x for x in inputs if x[1] in checked]) < llm.max_calls
@@ -511,8 +516,9 @@ def update(previous, now, ocr):
     llm_recent_cutoff = (today - dt.timedelta(days=14)).isoformat()
     report = enrich_gazette(jobs, education_checked, ocr, documents, llm=llm, recent_cutoff=llm_recent_cutoff)
     if llm.calls:
-        note = f" ({llm.disabled_reason})" if llm.disabled_reason else ""
-        print(f"Gemini LLM yedek · {llm.calls} çağrı{note}")
+        detail = llm.disabled_reason or llm.last_error
+        note = f" ({detail})" if detail else ""
+        print(f"Gemini LLM yedek · {llm.calls} çağrı · {llm.successes} başarılı{note}")
     for row in report:
         if row["state"] != "read":
             print(f"{GAZETTE} · {row['id']} · {row.get('error', 'PDF kısmen okundu')}")

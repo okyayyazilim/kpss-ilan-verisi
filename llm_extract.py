@@ -230,7 +230,9 @@ class LlmExtractor:
         self.checked = set(already_checked)
         self.in_flight = set()
         self.calls = 0
+        self.successes = 0
         self.disabled_reason = None
+        self.last_error = None
         self.lock = threading.Lock()
         self._transport = transport or self._post_gemini
 
@@ -244,6 +246,8 @@ class LlmExtractor:
             "contents": [{"parts": [{"text": prompt_text}]}],
             "generationConfig": {
                 "temperature": 0.1,
+                "maxOutputTokens": 2048,
+                "thinkingConfig": {"thinkingBudget": 0},
                 "responseMimeType": "application/json",
                 "responseSchema": RESPONSE_SCHEMA,
             },
@@ -257,13 +261,15 @@ class LlmExtractor:
                 "x-goog-api-key": self.api_key,
             },
         )
-        with urllib.request.urlopen(req, timeout=35) as resp:
+        with urllib.request.urlopen(req, timeout=50) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
         candidates = raw.get("candidates") or ()
         if not candidates:
             return None
         parts = candidates[0].get("content", {}).get("parts") or ()
-        text = "".join(p.get("text", "") for p in parts).strip()
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
         return json.loads(text) if text else None
 
     def extract_job(self, root_id, title, source_text, catalog, timezone, fallback_codes=()):
@@ -284,17 +290,27 @@ class LlmExtractor:
                     if verified is not None:
                         with self.lock:
                             self.checked.add(root_id)
+                            self.successes += 1
+                    else:
+                        with self.lock:
+                            self.last_error = "empty_response"
                     return verified
                 except urllib.error.HTTPError as err:
+                    summary = _http_error_summary(err)
                     if err.code in (400, 401, 403):
                         with self.lock:
-                            self.disabled_reason = _http_error_summary(err)
+                            self.disabled_reason = summary
+                            self.last_error = summary
                         return None
                     if err.code == 429 and attempt == 0:
                         time.sleep(2.0)
                         continue
+                    with self.lock:
+                        self.last_error = summary
                     return None
-                except Exception:
+                except Exception as err:
+                    with self.lock:
+                        self.last_error = f"{type(err).__name__}: {str(err)[:120]}"
                     return None
         finally:
             with self.lock:
