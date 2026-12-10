@@ -11,6 +11,7 @@ on:
       - update_feed.py
       - education.py
       - gazette_pdf.py
+      - raster_table.py
       - ocr.cjs
       - package.json
       - package-lock.json

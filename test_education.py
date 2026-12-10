@@ -1,11 +1,13 @@
 import datetime as dt
 import unittest
+from PIL import Image, ImageDraw
 
 from education import Catalog
 from gazette_pdf import (
-    application_times, column_positions, labelled_positions, scoped_positions,
+    application_times, column_positions, labelled_positions, scanned_table_positions, scoped_positions,
     table_header, table_positions, verified_positions,
 )
+from raster_table import recognize_cells, ruled_grids, table_image
 from update_feed import CATALOG, TURKEY, set_deadlines
 
 
@@ -94,6 +96,42 @@ class GraduationMatchingTest(unittest.TestCase):
         self.assertEqual("ON_LISANS", forest.level)
         self.assertIsNone(self.catalog.requirement("İktisadi ve İdari Bilimler Fakültesi mezunu olmak."))
         self.assertIsNone(self.catalog.requirement("Bilgisayar Mühendisliği alanında yüksek lisans mezunu olmak."))
+
+    def test_scanned_rows_use_their_own_level_and_program_cells(self):
+        cells = [
+            ["Ünvan", "Öğrenim Durumu", "Aranan Nitelikler"],
+            ["Diyetisyen", "Lisans", "1-Beslenme ve Diyetetik bölümünden mezun olmak.\n2-Hastanede görev yapmak."],
+            ["Sağlık Teknikeri", "Ön Lisans", "Diş Protez Teknolojisi programından mezun olmak."],
+            ["Sağlık Teknikeri", "Ön Lisans", "İlk ve Acil Yardım programından mezun olmak."],
+            ["Hemşire", "Lisans", "İlgili bölümlerinden mezun olmak."],
+        ]
+        rows = list(verified_positions(scanned_table_positions(cells, 2), self.catalog))
+        self.assertEqual(3, len(rows))
+        self.assertEqual(3, len({identity for identity, _, _ in rows}))
+        self.assertEqual("LISANS", rows[0][2].level)
+        self.assertNotEqual(rows[1][2].programs, rows[2][2].programs)
+        self.assertEqual("ON_LISANS", rows[1][2].level)
+
+    def test_ocr_word_coordinates_do_not_cross_cell_boundaries(self):
+        image = Image.new("L", (640, 310), 255)
+        draw = ImageDraw.Draw(image)
+        for y in (65, 110, 175, 250):
+            draw.line((65, y, 590, y + 2), fill=50, width=2)
+        for x in (65, 150, 280, 590):
+            draw.line((x, 66, x, 251), fill=50, width=2)
+        grids = list(ruled_grids(image))
+        self.assertEqual(1, len(grids))
+        _, boxes = table_image(image, grids[0])
+        self.assertEqual((3, 3), (len(boxes), len(boxes[0])))
+
+        def word(text, row, column):
+            left, top, _, _ = boxes[row][column]
+            return f"5\t1\t1\t1\t1\t1\t{left + 2}\t{top + 3}\t42\t13\t96\t{text}"
+
+        tsv = "\n".join([word("Mühendis", 1, 1), word("Hemşire", 2, 1), word("Bilgisayar", 1, 2),
+                         word("Hemşirelik", 2, 2)])
+        self.assertEqual([["", "Mühendis", "Bilgisayar"], ["", "Hemşire", "Hemşirelik"]],
+                         recognize_cells(tsv, boxes)[1:])
 
     def test_deadline_activates_when_applications_open(self):
         start, end = application_times(

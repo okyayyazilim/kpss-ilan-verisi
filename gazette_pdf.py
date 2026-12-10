@@ -1,6 +1,6 @@
 """Read Gazette position tables and OCR image-only pages without mixing positions."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import closing
 import datetime as dt
 import hashlib
@@ -15,27 +15,33 @@ import threading
 import pdfplumber
 import pypdfium2
 from pypdf import PdfReader
+from PIL import Image, ImageOps
 
 from education import fold
+from raster_table import recognize_cells, ruled_grids, table_image
 
 
 PDFIUM_LOCK = threading.Lock()
 POSITION_HEADERS = {
     "unvan", "unvani", "kadro unvani", "pozisyon unvani", "kadro", "pozisyon",
-    "kadro pozisyon unvani", "kadro unvan", "pozisyon adi", "pozisyonu", "kadro adi",
+    "kadro pozisyon unvani", "kadro unvan", "pozisyon adi", "pozisyonu", "kadro adi", "kadrosu",
 }
 CONDITION_HEADERS = {
     "niteligi", "nitelikler", "nitelikleri", "aranan nitelikler", "aranilan nitelikler", "ogrenim sarti",
     "ozel sartlar", "aranan ozel sartlar", "basvuru sartlari", "aciklama", "aciklamalar", "mezuniyet sarti",
     "aranilan nitelikler gorev tanimi", "aranan nitelikler gorev tanimi", "ogrenim dallari ve ozel sartlar",
     "ilan sarti", "ilan sartlari", "ozel kosullar", "nitelik ve ozel sartlar", "ozel nitelikler",
+    "nitelik aciklamasi",
 }
+EDUCATION_HEADERS = {"ogrenim durumu", "mezuniyet", "egitim durumu", "mezuniyet durumu", "ogrenim"}
 CODE_HEADERS = {
     "sira no", "sira", "ilan no", "ilan numarasi", "ilan kodu", "pozisyon kodu", "kadro kodu", "kadro no",
-    "unvan kodu", "ilan sira no", "ilan detay no", "s no", "sno",
+    "unvan kodu", "ilan sira no", "ilan detay no", "s no", "sno", "basvuru no",
 }
 SUBJECT_HEADERS = {"bolum", "bolumu", "bolum anabilim dali program", "bolum ana bilim dali program", "program"}
 POSITION_CODE = re.compile(r"[A-ZÇĞİÖŞÜ]{0,8}[- ./]?\d{1,8}(?:[./-]\d{1,8}){0,2}", re.I)
+LEVEL_HINTS = {"lisans": "LISANS", "on lisans": "ON_LISANS", "onlisans": "ON_LISANS",
+               "ortaogretim": "ORTAOGRETIM", "lise": "ORTAOGRETIM"}
 ROLE_LINE = re.compile(
     r"(?m)^\s*(?P<code>[A-ZÇĞİÖŞÜ]{1,8}[ -]?\d{1,4})\s*[-–:.)]\s*(?P<title>[^\n]{4,140})"
 )
@@ -61,6 +67,7 @@ class Position:
     conditions: str
     page: int
     method: str
+    level_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +76,7 @@ class Columns:
     conditions: int
     code: int | None
     subject: int | None
+    education: int | None = None
 
 
 def image_content(resources, depth=0):
@@ -98,24 +106,88 @@ class Ocr:
             with PDFIUM_LOCK, pypdfium2.PdfDocument(raw) as document:
                 for index in indexes:
                     file = Path(scratch) / f"page-{index}.png"
-                    with closing(document[index]) as page:
-                        scale = min(2.6, 2400 / max(page.get_size()))
-                        with closing(page.render(scale=scale, grayscale=True)) as bitmap:
-                            bitmap.to_pil().save(file)
+                    self.render(document, index).save(file)
                     files.append(str(file))
-            with self.lock:
-                if self.process is None or self.process.poll() is not None:
-                    self.process = subprocess.Popen(
-                        ["node", str(Path(__file__).with_name("ocr.cjs"))],
-                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                    )
-                self.process.stdin.write(json.dumps(files) + "\n")
-                self.process.stdin.flush()
-                reply = self.process.stdout.readline()
-                results = json.loads(reply) if reply else None
-                if not isinstance(results, list) or len(results) != len(files):
-                    raise ValueError("OCR yanıtı alınamadı")
-            return dict(zip(indexes, results))
+            return dict(zip(indexes, self.recognize(files)))
+
+    def read_tables(self, raw, indexes):
+        if not indexes:
+            return []
+        with tempfile.TemporaryDirectory(prefix="kpss-ocr-table-") as scratch:
+            tables = []
+            with PDFIUM_LOCK, pypdfium2.PdfDocument(raw) as document:
+                for index in indexes:
+                    image = self.render(document, index)
+                    for number, grid in enumerate(ruled_grids(image)):
+                        sheet, cells = table_image(image, grid)
+                        path = Path(scratch) / f"table-{index}-{number}.png"
+                        sheet.save(path)
+                        tables.append((path, index + 1, number, cells))
+            results = self.recognize([str(path) for path, _, _, _ in tables], table=True)
+            rows = []
+            for (path, page, number, boxes), result in zip(tables, results):
+                if result and result.get("tsv"):
+                    cells = recognize_cells(result["tsv"], boxes)
+                    self.recover_structure(path, cells, boxes)
+                    rows.append((page, number, cells))
+                elif result is None:
+                    raise ValueError("Tablo OCR yanıtı alınamadı")
+            return rows
+
+    def recover_structure(self, path, cells, boxes):
+        if table_header(cells) is None:
+            # Re-read the leading cells when OCR left a likely header incomplete.
+            candidates = [index for index, row in enumerate(cells[:2])
+                          if any(fold(text) in POSITION_HEADERS | CONDITION_HEADERS | CODE_HEADERS | EDUCATION_HEADERS
+                                 for text in row)]
+            self.recover_cells(path, cells, boxes, [(row, col) for row in candidates for col in range(len(cells[row]))])
+        header = table_header(cells)
+        if header:
+            first, columns = header
+            missing = [(index, columns.title) for index, row in enumerate(cells[first + 1:], first + 1)
+                       if not ROLE_TITLE.search(fold(row[columns.title])) and (
+                           row[columns.conditions] or (columns.education is not None and row[columns.education])
+                       )]
+            self.recover_cells(path, cells, boxes, missing)
+
+    def recover_cells(self, path, cells, boxes, indexes):
+        if not indexes:
+            return
+        files = []
+        with Image.open(path) as sheet:
+            for row, column in indexes:
+                source = sheet.crop(boxes[row][column])
+                enlarged = source.resize((source.width * 2, source.height * 2), Image.Resampling.BICUBIC)
+                destination = path.with_name(f"{path.stem}-cell-{row}-{column}.png")
+                ImageOps.expand(enlarged, border=20, fill=255).save(destination)
+                files.append(str(destination))
+        for (row, column), result in zip(indexes, self.recognize(files, cell=True)):
+            if result and result["confidence"] >= 78 and result["text"].strip():
+                cells[row][column] = result["text"].strip()
+
+    @staticmethod
+    def render(document, index):
+        with closing(document[index]) as page:
+            scale = min(2.6, 2400 / max(page.get_size()))
+            with closing(page.render(scale=scale, grayscale=True)) as bitmap:
+                return bitmap.to_pil().convert("L").copy()
+
+    def recognize(self, files, table=False, cell=False):
+        if not files:
+            return []
+        with self.lock:
+            if self.process is None or self.process.poll() is not None:
+                self.process = subprocess.Popen(
+                    ["node", str(Path(__file__).with_name("ocr.cjs"))],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                )
+            self.process.stdin.write(json.dumps({"files": files, "table": table, "cell": cell}) + "\n")
+            self.process.stdin.flush()
+            reply = self.process.stdout.readline()
+            results = json.loads(reply) if reply else None
+            if not isinstance(results, list) or len(results) != len(files):
+                raise ValueError("OCR yanıtı alınamadı")
+        return results
 
     def __enter__(self):
         return self
@@ -157,13 +229,15 @@ class Document:
         result = self.ocr_pages.get(index)
         return bool(result and result["confidence"] >= MIN_OCR_CONFIDENCE and result["text"].strip())
 
-    def positions(self):
+    def positions(self, ocr=None):
         positions = []
         previous = []
         section = ""
+        raster = []
         with pdfplumber.open(io.BytesIO(self.raw)) as tables:
             for index in range(len(self.pages)):
                 page, layouts = index + 1, []
+                count = len(positions)
                 if index not in self.images:
                     for table in tables.pages[index].find_tables():
                         cells = table.extract()
@@ -189,7 +263,29 @@ class Document:
                 positions.extend(labelled_positions(source, index + 1, method))
                 positions_for_section, section = scoped_positions(source, index + 1, method, section)
                 positions.extend(positions_for_section)
+                if len(positions) == count and (index in self.images or likely_digital_table(source)):
+                    raster.append(index)
+        if ocr is not None:
+            for page, number, cells in ocr.read_tables(self.raw, raster):
+                positions.extend(scanned_table_positions(cells, page, number))
         return positions
+
+
+def likely_digital_table(text):
+    normalized = fold(text)
+    return bool(re.search(r"\b(?:unvan|unvani|pozisyon)\b", normalized)
+                and re.search(r"\b(?:niteligi|nitelikler|ozel sartlar|kosullar|ilan sarti|aciklama|mezuniyet)\b", normalized))
+
+
+def scanned_table_positions(cells, page, table_index=0):
+    header = table_header(cells)
+    if not header:
+        return
+    first, columns = header
+    for index, row in enumerate(cells[first + 1:], first + 1):
+        for position in column_positions([row], columns, page, method="ocr-table"):
+            if position.conditions and ROLE_TITLE.search(fold(position.title)):
+                yield replace(position, code=f"ocr-table-{page}-{table_index}-{index}")
 
 
 def table_header(cells):
@@ -201,7 +297,8 @@ def table_header(cells):
             continue
         code = next((column for column, name in enumerate(headers) if name in CODE_HEADERS), None)
         subject = next((column for column, name in enumerate(headers) if name in SUBJECT_HEADERS), None)
-        return index, Columns(title_columns[0], condition_columns[0], code, subject)
+        education = next((column for column, name in enumerate(headers) if name in EDUCATION_HEADERS), None)
+        return index, Columns(title_columns[0], condition_columns[0], code, subject, education)
     return None
 
 
@@ -210,13 +307,18 @@ def column_positions(cells, columns, page, continuation=False, method="table"):
     for data in cells:
         title = " ".join((data[columns.title] or "").split())
         conditions = data[columns.conditions] or ""
+        education = (data[columns.education] or "") if columns.education is not None else ""
+        level_hint = LEVEL_HINTS.get(fold(education))
+        if education and level_hint is None:
+            conditions = f"- {education}\n- {conditions}" if conditions else education
         code = re.sub(r"\s+", "", data[columns.code] or "") if columns.code is not None else ""
         if not title:
             # A vertically merged title/code cell may have additional lines within its own row.
             if current and conditions and data[columns.title] is None and (
                 columns.code is None or data[columns.code] is None
             ):
-                current = Position(current.code, current.title, current.conditions + "\n" + conditions, page, method)
+                current = Position(current.code, current.title, current.conditions + "\n" + conditions,
+                                   page, method, current.level_hint)
             elif code and current:
                 yield current
                 current = None
@@ -231,7 +333,7 @@ def column_positions(cells, columns, page, continuation=False, method="table"):
             continue
         if not code and subject and fold(subject) != fold(title):
             title = f"{title} · {subject}"
-        current = Position(code, title, conditions, page, method)
+        current = Position(code, title, conditions, page, method, level_hint)
     if current:
         yield current
 
@@ -297,7 +399,7 @@ def verified_positions(positions, catalog):
         identity = fold(position.code).replace(" ", "") if position.code else fold(position.title)
         groups.setdefault(identity, []).append(position)
     for identity, group in groups.items():
-        requirements = {catalog.requirement(position.conditions) for position in group}
+        requirements = {catalog.requirement(position.conditions, position.level_hint) for position in group}
         if len(requirements) == 1 and None not in requirements and len({fold(row.title) for row in group}) == 1:
             code = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
             yield code, group[0], requirements.pop()

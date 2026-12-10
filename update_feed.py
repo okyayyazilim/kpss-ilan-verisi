@@ -25,7 +25,7 @@ GAZETTE_PDF = re.compile(
     r"https://(?:www\.)?resmigazete\.gov\.tr/ilanlar/eskiilanlar/20\d{2}/\d{2}/(20\d{6}-4-\d+\.pdf)"
 )
 CATALOG = Path(__file__).with_name("public_job_programs.json")
-EDUCATION_VERSION = 2
+EDUCATION_VERSION = 3
 LEVELS = {
     "herhangi bir lisans programindan mezun olmak": "LISANS",
     "herhangi bir on lisans programindan mezun olmak": "ON_LISANS",
@@ -225,7 +225,7 @@ def enrichment(job, document, catalog, ocr):
     document.read_images(ocr, document.images)
     text = "\n".join(document.text(index) for index in range(len(document.pages)))
     amended = re.search(r"\b(?:duzeltilmistir|ilan duzeltmesi|ilan iptali)\b", fold(text))
-    positions = [] if amended else document.positions()
+    positions = [] if amended else document.positions(ocr)
     rows = list(verified_positions(positions, catalog))
     institution = next((line.strip().rstrip(":") for line in text.splitlines()[:16]
                         if re.search(r"(?:rektörlüğünden|başkanlığından|bakanlığından|müdürlüğünden)\s*:", line, re.I)), "")
@@ -250,6 +250,8 @@ def enrichment(job, document, catalog, ocr):
         "pages": len(document.pages),
         "ocrPages": len(document.images),
         "ocrReadablePages": sum(document.has_ocr_text(index) for index in document.images),
+        "ocrTablePositions": sum(position.method == "ocr-table" for position in positions),
+        "ocrTableVerified": sum(row["educationMethod"] == "ocr-table" for row in enriched),
         "positions": len(positions),
         "verified": len(enriched),
         "review": ("matched" if enriched else "amendment" if amended else "no_matching_catalog_rule"

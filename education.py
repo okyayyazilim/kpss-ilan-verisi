@@ -22,7 +22,7 @@ class Requirement:
 
 
 GENERAL = {
-    "ORTAOGRETIM": r"(?:herhangi bir )?(?:orta ?ogretim(?: lise(?: ve dengi)?)?(?: kurumundan| kurumlarinin herhangi bir alanindan)?|lise(?: ve dengi)?(?: okul(?:undan)?)?) mezun(?:u)? olmak",
+    "ORTAOGRETIM": r"(?:herhangi bir )?(?:orta ?ogretim(?: lise(?: ve dengi)?)?(?: okulu| kurumundan| kurumlarinin herhangi bir alanindan)?|lise(?: ve dengi)?(?: okul(?:undan)?)?) mezun(?:u)? olmak",
     "ON_LISANS": r"(?:herhangi bir )?on ?lisans(?: programindan)? mezun(?:u)? olmak",
     "LISANS": r"(?:herhangi bir )?lisans(?: programindan)? mezun(?:u)? olmak",
 }
@@ -51,7 +51,12 @@ SECONDARY_AREAS = re.compile(
     rf"(?:orta ?ogretim(?: lise(?: ve dengi)?)?|meslek lisesi) kurumlarinin {NAMES} "
     r"(?:alanindan|alani ve dallarindan|alanlarinin (?:herhangi )?birinden|alani ve dallarinin (?:herhangi )?birinden) mezun olmak"
 )
-CLAUSE_BREAK = re.compile(r"(?im)^[ \t]*(?:[-–•]|[a-zçğıöşü][.)-]|\d+[.)])[ \t]*|[.;](?=\s|$)")
+SECONDARY_BRANCH = re.compile(
+    r"(?:orta ?ogretim(?: kurumlarinin)?|meslek liselerinin) (?P<area>.+?) alani "
+    r"(?P<branch>.+?) dalindan mezun olmak"
+)
+PROGRAM_WITH_LEVEL_CELL = re.compile(rf"{NAMES} {PROGRAM} mezun olmak")
+CLAUSE_BREAK = re.compile(r"(?im)^[ \t]*(?:[-–•]|[a-zçğıöşü][.)-]|\d+[.)-])[ \t]*|[.;](?=\s|$)")
 PREFIX = re.compile(r"^(?:ogrenim sarti|mezuniyet sarti|mezuniyet|universitelerin|yuksekogretim kurumlarinin) ")
 ALTERNATIVE = re.compile(" (?:veya|ya da|ile) ")
 
@@ -65,7 +70,7 @@ class Catalog:
             if row["level"] == "ORTAOGRETIM":
                 self.areas.setdefault(fold(row["name"].split(" / ", 1)[0]), set()).add(row["key"])
 
-    def requirement(self, text):
+    def requirement(self, text, level_hint=None):
         requirements = set()
         text = re.sub(r"(?i)\b(fakültelerin|programlarından|bölümlerinden|kurumlarının)\s*;", r"\1 ", text)
         text = re.sub(r"(?i)\bmezunu\s+olup\s*,", "mezunu olmak. ", text)
@@ -74,12 +79,16 @@ class Catalog:
             normalized = PREFIX.sub("", normalized)
             # A following condition can stay in the same cell. An alternative must stay in the clause.
             normalized = re.split(r", (?=(?:kpss|20\d{2} yili|en az|adaylarin|b sinifi)\b)", normalized, maxsplit=1)[0]
-            rule = self._clause(normalized)
+            rule = self._clause(normalized, level_hint)
             if rule:
                 requirements.add(rule)
-        return requirements.pop() if len(requirements) == 1 else None
+        if len(requirements) == 1:
+            rule = requirements.pop()
+            if not level_hint or level_hint == rule.level:
+                return rule
+        return None
 
-    def _clause(self, clause):
+    def _clause(self, clause, level_hint):
         for pattern in SAME_FIELD_DEGREES:
             match = pattern.fullmatch(clause)
             if match:
@@ -96,12 +105,18 @@ class Catalog:
         area = SECONDARY_AREAS.fullmatch(clause)
         if area:
             return self._named("ORTAOGRETIM", area["names"], area=True)
+        branch = SECONDARY_BRANCH.fullmatch(clause)
+        if branch:
+            return self._named("ORTAOGRETIM", f"{branch['area']} {branch['branch']}")
         for pattern in NAMED:
             match = pattern.fullmatch(clause)
             if match:
                 level = "LISANS" if match["degree"] == "lisans" else "ON_LISANS"
                 if rule := self._named(level, match["names"]):
                     return rule
+        implicit = PROGRAM_WITH_LEVEL_CELL.fullmatch(clause)
+        if implicit and level_hint in ("LISANS", "ON_LISANS"):
+            return self._named(level_hint, implicit["names"])
         return None
 
     def _named(self, level, names, area=False):
