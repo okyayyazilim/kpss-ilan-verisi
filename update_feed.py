@@ -11,7 +11,7 @@ import subprocess
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-from education import Catalog, fold
+from education import Catalog, extract_conditions, fold
 from gazette_pdf import Document, Ocr, application_times, is_kpss_notice, verified_positions
 from portals import (
     EKPSS, ISKUR, KARIYER, OSYM, SBB,
@@ -29,7 +29,7 @@ GAZETTE_PDF = re.compile(
     r"https://(?:www\.)?resmigazete\.gov\.tr/ilanlar/eskiilanlar/20\d{2}/\d{2}/(20\d{6}-4-\d+\.pdf)"
 )
 CATALOG = Path(__file__).with_name("public_job_programs.json")
-EDUCATION_VERSION = 6
+EDUCATION_VERSION = 7
 LEVELS = {
     "herhangi bir lisans programindan mezun olmak": "LISANS",
     "herhangi bir on lisans programindan mezun olmak": "ON_LISANS",
@@ -271,8 +271,14 @@ def enrichment(job, document, catalog, ocr):
     start, end = application_times(text, TURKEY, published_day)
     use_parent = len(positions) == len(rows) == 1 and rows[0][1].method == "table"
     enriched = []
+    common_cond = extract_conditions(text, title=job["title"])
     for key, position, requirement in rows:
-        row = job | requirement.fields() | {
+        pos_cond = extract_conditions(
+            position.conditions,
+            title=position.title,
+            doc_text=text,
+        )
+        row = job | requirement.fields() | pos_cond | {
             "id": job["id"] if use_parent else f"{job['id']}:{key}",
             "title": position.title[:240],
             "educationPage": position.page,
@@ -288,7 +294,7 @@ def enrichment(job, document, catalog, ocr):
         doc_reqs = catalog.document_requirements(text)
         for req in doc_reqs:
             suffix = "" if len(doc_reqs) == 1 else f":{req.level.lower()}"
-            row = job | req.fields() | {
+            row = job | req.fields() | common_cond | {
                 "id": f"{job['id']}{suffix}",
                 "educationPage": 1,
                 "educationMethod": "prose",
@@ -300,7 +306,7 @@ def enrichment(job, document, catalog, ocr):
                 row.update(applicationStart=start, applicationEnd=end)
             enriched.append(row)
     if not enriched and not amended:
-        updated_parent = dict(job)
+        updated_parent = dict(job) | common_cond
         updated_parent["kpss"] = kpss
         if institution and not updated_parent.get("institution"):
             updated_parent["institution"] = institution[:180]

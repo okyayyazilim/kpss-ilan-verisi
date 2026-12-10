@@ -13,7 +13,7 @@ import tempfile
 import threading
 from urllib.parse import quote, urljoin, urlsplit
 
-from education import Requirement, fold
+from education import Requirement, extract_conditions, fold
 from gazette_pdf import Document, application_times, is_kpss_notice, verified_positions
 
 
@@ -153,7 +153,12 @@ def _enrich_pdf_bytes(raw_bytes, base_job, catalog, ocr, timezone, published_day
         enriched = []
         for key, position, requirement in rows:
             pos_title = " ".join(position.title.split())[:240] or base_job["title"]
-            row = base_job | requirement.fields() | {
+            pos_cond = extract_conditions(
+                position.conditions,
+                title=pos_title,
+                doc_text=text,
+            )
+            row = base_job | requirement.fields() | pos_cond | {
                 "id": base_job["id"] if use_parent else f"{base_job['id']}:{key}",
                 "title": pos_title,
                 "educationPage": position.page,
@@ -162,20 +167,21 @@ def _enrich_pdf_bytes(raw_bytes, base_job, catalog, ocr, timezone, published_day
             }
             enriched.append(row)
         return enriched
+    doc_cond = extract_conditions(text, title=base_job["title"])
     if kpss:
         doc_reqs = catalog.document_requirements(text)
         if doc_reqs:
             out = []
             for req in doc_reqs:
                 suffix = "" if len(doc_reqs) == 1 else f":{req.level.lower()}"
-                out.append(base_job | req.fields() | {
+                out.append(base_job | req.fields() | doc_cond | {
                     "id": f"{base_job['id']}{suffix}",
                     "educationPage": 1,
                     "educationMethod": "prose",
                     "kpss": True,
                 })
             return out
-    return [base_job | {"kpss": kpss}]
+    return [base_job | doc_cond | {"kpss": kpss}]
 
 
 def collect_sbb(today, timezone, catalog, ocr, cache):
@@ -386,8 +392,9 @@ def collect_kariyer(now_dt, timezone, catalog, ocr):
             rkey = stable_id(title, sub.get("unvan") or "", str(idx), metin[:100])
             _, role_end = application_times(metin, timezone)
             deadline = min(role_end, job["deadline"]) if role_end and role_end > now_ms else job["deadline"]
+            role_cond = extract_conditions(metin, title=title)
             if not reqs:
-                roles.append(clean_base | {
+                roles.append(clean_base | role_cond | {
                     "id": f"{job['id']}:{rkey}",
                     "title": title[:240],
                     "deadline": deadline,
@@ -412,7 +419,7 @@ def collect_kariyer(now_dt, timezone, catalog, ocr):
                         merged_reqs.append(Requirement(lvl, tuple(sorted(keys))))
                 for req in merged_reqs:
                     suffix = "" if len(merged_reqs) == 1 else f"-{req.level.lower()}"
-                    roles.append(clean_base | req.fields() | {
+                    roles.append(clean_base | req.fields() | role_cond | {
                         "id": f"{job['id']}:{rkey}{suffix}",
                         "title": title[:240],
                         "deadline": deadline,
@@ -583,6 +590,7 @@ def _osym_positions(pdf_bytes, qual_map, level, period, day_str, end_ms, now_ms,
                 all_progs = edu_code in quals
                 if not all_progs and not prog_keys:
                     continue
+                osym_cond = extract_conditions("", codes=quals)
                 out.append({
                     "id": f"osym:{period}:{pos_code}",
                     "source": OSYM,
@@ -599,7 +607,8 @@ def _osym_positions(pdf_bytes, qual_map, level, period, day_str, end_ms, now_ms,
                     "codes": sorted(quals),
                     "institution": summary,
                     "kpss": True,
-                })
+                    "interview": "Mülakatsız",
+                } | osym_cond)
     return out
 
 
@@ -772,6 +781,7 @@ def collect_institution_notices(today, timezone, catalog, ocr, cache):
             if not end and real_day and (today - real_day).days > 45:
                 continue
             day_str = (real_day or today).isoformat()
+            notice_cond = extract_conditions(detail_txt, title=title)
             base = {
                 "id": nid,
                 "source": source_name,
@@ -782,7 +792,7 @@ def collect_institution_notices(today, timezone, catalog, ocr, cache):
                 "level": "",
                 "allPrograms": False,
                 "kpss": is_kpss_notice(title, detail_txt),
-            }
+            } | notice_cond
             if start and end:
                 base["applicationStart"] = start
                 base["applicationEnd"] = end

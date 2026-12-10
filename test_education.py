@@ -274,6 +274,34 @@ class GraduationMatchingTest(unittest.TestCase):
         self.assertFalse(_is_hiring_title("680 Sözleşmeli Personel Alımı Kapsamında Yerleşen Adaylardan İstenilen Belgelere İlişkin Duyuru"))
         self.assertTrue(_is_hiring_title("Müfettiş Yardımcılığı Giriş Sınavı Duyurusu"))
 
+    def test_extract_conditions_structured_criteria(self):
+        from education import extract_conditions
+
+        cond = extract_conditions(
+            "CİNSİYET : Kadın\n"
+            "- 2026 yılı KPSS(P94)'ten en az 70 puan almış olmak.\n"
+            "- 35 (otuz beş) yaşını doldurmamış olmak (01/01/1992 ve daha sonra doğanlar).\n"
+            "- YDS/e-YDS'den en az (C) düzeyinde puan almış olmak.\n"
+            "- Alanında en az 3 yıl mesleki tecrübe sahibi olmak.\n"
+            "- Yükseköğretim kurumlarının örgün eğitim programlarında aktif öğrenci kaydı bulunanlar başvuru yapamaz.\n"
+            "- B sınıfı sürücü belgesine sahip olmak, MEB onaylı bilgisayar işletmeni sertifikası.\n"
+            "- Yazılı ve sözlü sınav yapılmaksızın yalnızca KPSS puan sıralamasına göre yerleştirme yapılacaktır.",
+            codes=("1103", "6225"),
+        )
+        self.assertEqual(70, cond["minScore"])
+        self.assertEqual(["P94"], cond["scoreTypes"])
+        self.assertEqual(35, cond["maxAge"])
+        self.assertEqual("1992-01-01", cond["minBirthDate"])
+        self.assertEqual(70, cond["minYds"])
+        self.assertEqual("K", cond["gender"])
+        self.assertEqual(3, cond["experienceYears"])
+        self.assertEqual("Mülakatsız", cond["interview"])
+        self.assertEqual(["ehliyet", "orgun_kisit", "sertifika_pc"], cond["reqTags"])
+
+        mulakat = extract_conditions("Sözlü sınav ve mülakat ile personel alınacaktır. Erkek adaylar için askerlik durumu...")
+        self.assertEqual("Mülakatlı", mulakat["interview"])
+        self.assertNotIn("gender", mulakat)
+
 
 if __name__ == "__main__":
     unittest.main()

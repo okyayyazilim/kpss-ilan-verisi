@@ -1,6 +1,7 @@
 """Resolve graduation requirements against the Android program catalog."""
 
 from dataclasses import dataclass
+import datetime as dt
 import json
 from pathlib import Path
 import re
@@ -479,3 +480,156 @@ class Catalog:
                 keys.update(self._lookup_program(level, parts[j], area=area, allow_faculties=allow_faculties))
                 j += 1
         return Requirement(level, tuple(sorted(keys))) if keys else None
+
+
+def extract_conditions(text, title="", codes=(), doc_text=""):
+    """Extract structured eligibility criteria (score, age, YDS, gender, experience, interview, badges)."""
+    primary = (text or "").replace("\u00a0", " ")
+    secondary = (doc_text or "").replace("\u00a0", " ")
+    folded_primary = fold(f"{title} {primary}")
+    folded_all = fold(f"{title} {primary} {secondary[:4500]}")
+
+    out = {}
+    code_set = {str(c).strip() for c in (codes or ()) if c}
+
+    score_src = primary if re.search(r"\b(?:kpss|puan)\b", folded_primary) else f"{primary} {secondary[:4500]}"
+    folded_score = fold(score_src)
+    types = []
+    for m in re.finditer(r"(?<![a-z0-9])(?:kpss\s*)?\(?p\s*(121|94|93|[1-4]?\d)\)?(?![a-z0-9])", folded_score):
+        num = int(m.group(1))
+        if num == 0:
+            continue
+        code = f"P{num}"
+        if code not in types and re.search(r"\b(?:kpss|puan|taban)\b", folded_score[max(0, m.start() - 40):m.end() + 40]):
+            types.append(code)
+    if types:
+        out["scoreTypes"] = sorted(types)
+
+    def _find_kpss_scores(src_folded):
+        found = []
+        for pat in (
+            r"(?:kpss[^\n.;]{0,95}?(?:en az|asgari)|kpss\s*taban\s*puan\w*|taban\s*puan\w*)\s*:?\s*(\d{2})\b",
+            r"(?:en az|asgari)\s*(\d{2})(?:\s*\([^)]+\))?\s*kpss\s*puan",
+            r"kpss[^\n.;]{0,70}?\b(\d{2})\s*ve\s*(?:uzeri|ustu)\s*puan",
+        ):
+            for m in re.finditer(pat, src_folded):
+                val = int(m.group(1))
+                if 50 <= val <= 95:
+                    found.append(val)
+        return found
+
+    min_scores = _find_kpss_scores(fold(primary))
+    if not min_scores and secondary:
+        sec_scores = _find_kpss_scores(fold(secondary[:4500]))
+        if len(set(sec_scores)) == 1:
+            min_scores = sec_scores
+    if min_scores:
+        out["minScore"] = min(min_scores)
+
+    ages = []
+    for m in re.finditer(
+        r"\b(\d{2})\s+(?:(?:[a-z]+\s+){1,2})?yas(?:ini|indan)\s*(?:doldurmamis|gun almamis|bitirmemis|asmamis)"
+        r"|\byas\s*siniri\s*:?\s*(\d{2})\b",
+        folded_all,
+    ):
+        val = int(m.group(1) or m.group(2))
+        if 18 <= val <= 55:
+            ages.append(val)
+    if ages:
+        out["maxAge"] = min(ages)
+
+    raw_all = f"{primary}\n{secondary[:4500]}"
+    births = []
+    for m in re.finditer(
+        r"(\d{1,2})\s*[./]\s*(\d{1,2})\s*[./]\s*(19\d{2}|20\d{2})\s*(?:tarihi\s+ve\s+sonra|ve\s+(?:daha\s+)?sonra\s*(?:do[gğ]an|do[gğ]umlu)|ve\s+[uü]st)",
+        raw_all,
+        re.I,
+    ):
+        try:
+            y, mo, d = int(m.group(3)), int(m.group(2)), int(m.group(1))
+            if 1960 <= y <= 2012:
+                births.append(dt.date(y, mo, d).isoformat())
+        except ValueError:
+            continue
+    if births:
+        out["minBirthDate"] = max(births)
+
+    yds_scores = []
+    if not re.search(r"\byds\s+sarti\s+(?:aranma|bulunma)", folded_all):
+        grade_map = {"a": 90, "b": 80, "c": 70, "d": 60, "e": 50}
+        for m in re.finditer(
+            r"(?:yds|e\s*yds|yabanci dil)[^\n.;]{0,90}?(?:en az|asgari|taban)\s*(\d{2})\b",
+            folded_all,
+        ):
+            val = int(m.group(1))
+            if 45 <= val <= 95:
+                yds_scores.append(val)
+        if not yds_scores:
+            for m in re.finditer(
+                r"(?:yds|e\s*yds|yabanci dil)[^\n.;]{0,95}?(?:en az|asgari)\s*([abcde])\s*(?:duzey\w*|seviye\w*)",
+                folded_all,
+            ):
+                yds_scores.append(grade_map[m.group(1)])
+    if yds_scores:
+        out["minYds"] = min(yds_scores)
+
+    gender = ""
+    gm = re.search(
+        r"cinsiyet(?:i)?\s*[: ]+\s*(kadin|bayan|erkek)\b|\b(?:yalnizca|sadece)\s+(kadin|bayan|erkek)\s+aday",
+        fold(f"{primary} {secondary[:1500]}"),
+    )
+    if gm:
+        tok = gm.group(1) or gm.group(2)
+        gender = "K" if tok in ("kadin", "bayan") else "E"
+    elif "1101" in code_set and "1103" not in code_set:
+        gender = "E"
+    elif "1103" in code_set and "1101" not in code_set:
+        gender = "K"
+    if gender:
+        out["gender"] = gender
+
+    exps = []
+    for m in re.finditer(
+        r"\b(?:en az|asgari)\s+(\d{1,2})\s+(?:(?:[a-z]+\s+){1,2})?yil\s*(?:mesleki\s+)?(?:tecrube|deneyim|hizmet\s+suresi|fiilen\s+calis)",
+        folded_all,
+    ):
+        val = int(m.group(1))
+        if 1 <= val <= 15:
+            exps.append(val)
+    if exps:
+        out["experienceYears"] = min(exps)
+
+    if re.search(
+        r"\b(?:mulakat|sozlu(?: sinav)?|yazili ve sozlu)(?:\s+ve\s+(?:mulakat|uygulamali sinav))?\s+yapilma(?:ksizin|dan)\b|"
+        r"\bmulakatsiz\b|\bsadece kpss puan(?:i|ina)?\s*(?:ustunlugune|siralamasina)\s+gore\b",
+        folded_all,
+    ):
+        out["interview"] = "Mülakatsız"
+    elif re.search(r"\b(?:sozlu sinav\w*|mulakat\w*|yarisma sinavi|uygulamali sinav\w*)\b", folded_all):
+        out["interview"] = "Mülakatlı"
+
+    tags = []
+    if ({"6506", "6510", "6512", "6514", "6516"} & code_set) or re.search(
+        r"\b(?:en az\s+)?[bcde]\s+sinifi\s+(?:surucu belgesi|ehliyet)|\bsurucu belgesine sahip\b",
+        folded_all,
+    ):
+        tags.append("ehliyet")
+    if "6225" in code_set or re.search(
+        r"\bmeb onayli bilgisay\w*|\bbilgisayar isletmen(?:i|ligi)\s+sertifika",
+        folded_all,
+    ):
+        tags.append("sertifika_pc")
+    if re.search(r"\bozel guvenlik\s+(?:gorevlisi\s+)?kimlik kart", folded_all):
+        tags.append("guvenlik_karti")
+    if re.search(r"\bikamet\s+(?:ediyor olmak|etmek|sarti)\b", folded_all):
+        tags.append("ikamet")
+    if re.search(
+        r"\borgun\s+(?:ogretim|egitim).{0,90}?(?:kayit\w*|kaydi|mezun).{0,35}?(?:olmamak|bulunmamak|basvuru yapamaz)",
+        folded_all,
+    ):
+        tags.append("orgun_kisit")
+    if re.search(r"\baskerlik hizmetini\s+(?:fiilen\s+)?yapmis olmak\b", folded_all):
+        tags.append("askerlik")
+    if tags:
+        out["reqTags"] = sorted(tags)
+    return out
