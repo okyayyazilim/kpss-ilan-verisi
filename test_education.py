@@ -365,7 +365,7 @@ class GraduationMatchingTest(unittest.TestCase):
         bad_llm = LlmExtractor(api_key="bad", max_calls=5, transport=auth_fail)
         self.assertIsNone(bad_llm.extract_job("rg:other.pdf", "Başka İlan", source_text, self.catalog, TURKEY))
         self.assertFalse(bad_llm.enabled)
-        self.assertEqual("HTTP 403", bad_llm.disabled_reason)
+        self.assertTrue(bad_llm.disabled_reason.startswith("HTTP 403"))
 
     def test_portal_retention_on_error_and_llm_recheck_unresolved_gazette(self):
         from unittest import mock

@@ -32,7 +32,8 @@ RESPONSE_SCHEMA = {
                     "title": {"type": "STRING"},
                     "levels": {
                         "type": "ARRAY",
-                        "items": {"type": "STRING", "enum": ["ORTAOGRETIM", "ON_LISANS", "LISANS"]},
+                        "description": "ORTAOGRETIM, ON_LISANS veya LISANS",
+                        "items": {"type": "STRING"},
                     },
                     "allPrograms": {"type": "BOOLEAN"},
                     "programNames": {"type": "ARRAY", "items": {"type": "STRING"}},
@@ -42,9 +43,9 @@ RESPONSE_SCHEMA = {
                     "maxAge": {"type": "INTEGER"},
                     "minBirthDate": {"type": "STRING"},
                     "minYds": {"type": "INTEGER"},
-                    "gender": {"type": "STRING", "enum": ["", "E", "K"]},
+                    "gender": {"type": "STRING", "description": "E, K veya boş"},
                     "experienceYears": {"type": "INTEGER"},
-                    "interview": {"type": "STRING", "enum": ["", "Mülakatlı", "Mülakatsız"]},
+                    "interview": {"type": "STRING", "description": "Mülakatlı, Mülakatsız veya boş"},
                     "evidence": {
                         "type": "STRING",
                         "description": "Mezuniyet veya başvuru şartını kanıtlayan metindeki birebir kısa Türkçe alıntı.",
@@ -196,6 +197,20 @@ def verify_llm_payload(payload, source_text, title, catalog, timezone, fallback_
     return {"kpss": True, "applicationEnd": end_ms, "rows": verified_rows}
 
 
+def _http_error_summary(err):
+    try:
+        raw = err.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        err_info = data.get("error") or {}
+        status = err_info.get("status", "")
+        msg = err_info.get("message", "") or raw
+    except Exception:
+        status, msg = "", str(err)
+    cleaned = re.sub(r"AIza[0-9A-Za-z_-]{10,}", "***", " ".join(str(msg).split()))[:160]
+    prefix = f"HTTP {err.code} {status}".strip()
+    return f"{prefix}: {cleaned}" if cleaned else prefix
+
+
 class LlmExtractor:
     def __init__(
         self,
@@ -273,7 +288,7 @@ class LlmExtractor:
                 except urllib.error.HTTPError as err:
                     if err.code in (400, 401, 403):
                         with self.lock:
-                            self.disabled_reason = f"HTTP {err.code}"
+                            self.disabled_reason = _http_error_summary(err)
                         return None
                     if err.code == 429 and attempt == 0:
                         time.sleep(2.0)
