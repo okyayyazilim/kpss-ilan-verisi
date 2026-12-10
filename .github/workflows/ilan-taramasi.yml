@@ -9,6 +9,7 @@ on:
     paths:
       - update_feed.py
       - portals.py
+      - llm_extract.py
       - education.py
       - gazette_pdf.py
       - raster_table.py
@@ -34,6 +35,7 @@ jobs:
     timeout-minutes: 25
     env:
       PYTHONUTF8: '1'
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: actions/setup-python@v6

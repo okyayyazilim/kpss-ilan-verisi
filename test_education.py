@@ -302,6 +302,71 @@ class GraduationMatchingTest(unittest.TestCase):
         self.assertEqual("Mülakatlı", mulakat["interview"])
         self.assertNotIn("gender", mulakat)
 
+    def test_llm_fallback_grounding_catalog_and_quota(self):
+        import urllib.error
+        from llm_extract import LlmExtractor
+
+        source_text = (
+            "Kurumumuz bünyesineKPSS P3 puanından en az 75 puan almış olmak şartıyla "
+            "Bilgisayar Mühendisliği veya İktisat mezunları arasından uzman alınacaktır. "
+            "Son başvuru 2026-12-28 saat 17:30'dur. Sözlü sınav yapılacaktır."
+        )
+        # 1. Grounded role matches catalog + condition fields + applicationEnd
+        grounded_calls = []
+
+        def fake_transport(prompt):
+            grounded_calls.append(prompt)
+            return {
+                "kpss": True,
+                "applicationEnd": "2026-12-28 17:30",
+                "roles": [
+                    {
+                        "title": "Bilişim ve İktisat Uzmanı",
+                        "levels": ["LISANS"],
+                        "allPrograms": False,
+                        "programNames": ["Bilgisayar Mühendisliği", "VarolmayanHayaliBolum"],
+                        "facultyGroups": [],
+                        "minScore": 75,
+                        "scoreTypes": ["P3"],
+                        "interview": "Mülakatlı",
+                        "evidence": "Bilgisayar Mühendisliği veya İktisat mezunları arasından uzman alınacaktır",
+                    },
+                    {
+                        "title": "Uydurma Kadro",
+                        "levels": ["ORTAOGRETIM"],
+                        "allPrograms": True,
+                        "programNames": [],
+                        "evidence": "Bu cümle ilanın içinde kesinlikle geçmiyor",
+                    },
+                ],
+            }
+
+        llm = LlmExtractor(api_key="test-key", max_calls=2, transport=fake_transport)
+        res = llm.extract_job("rg:fake.pdf", "Uzman Alımı", source_text, self.catalog, TURKEY)
+        self.assertIsNotNone(res)
+        self.assertTrue(res["kpss"])
+        self.assertEqual(dt.datetime(2026, 12, 28, 17, 30, 0, tzinfo=TURKEY).timestamp() * 1000, res["applicationEnd"])
+        self.assertEqual(1, len(res["rows"]))
+        _, _, req, cond = res["rows"][0]
+        self.assertEqual("LISANS", req.level)
+        self.assertEqual(("3124",), req.programs)
+        self.assertEqual(75, cond["minScore"])
+        self.assertEqual("Mülakatlı", cond["interview"])
+        self.assertIn("rg:fake.pdf", llm.checked)
+
+        # 2. Already checked job is not sent again
+        self.assertIsNone(llm.extract_job("rg:fake.pdf", "Uzman Alımı", source_text, self.catalog, TURKEY))
+        self.assertEqual(1, len(grounded_calls))
+
+        # 3. Auth failure disables cleanly
+        def auth_fail(_):
+            raise urllib.error.HTTPError("https://example.test", 403, "Forbidden", {}, None)
+
+        bad_llm = LlmExtractor(api_key="bad", max_calls=5, transport=auth_fail)
+        self.assertIsNone(bad_llm.extract_job("rg:other.pdf", "Başka İlan", source_text, self.catalog, TURKEY))
+        self.assertFalse(bad_llm.enabled)
+        self.assertEqual("HTTP 403", bad_llm.disabled_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlsplit
 
 from education import Catalog, extract_conditions, fold
 from gazette_pdf import Document, Ocr, application_times, is_kpss_notice, verified_positions
+from llm_extract import LlmExtractor
 from portals import (
     EKPSS, ISKUR, KARIYER, OSYM, SBB,
     collect_institution_notices, collect_iskur, collect_kariyer, collect_osym_guides, collect_sbb,
@@ -258,7 +259,7 @@ def gazette(today, checked, documents, ocr):
     return jobs, complete
 
 
-def enrichment(job, document, catalog, ocr):
+def enrichment(job, document, catalog, ocr, llm=None):
     document.read_images(ocr, document.images)
     text = "\n".join(document.text(index) for index in range(len(document.pages)))
     amended = re.search(r"\b(?:duzeltilmistir|duzeltme ilani|ilan duzeltmesi|ilan iptali)\b", fold(text))
@@ -305,6 +306,32 @@ def enrichment(job, document, catalog, ocr):
             if start and end:
                 row.update(applicationStart=start, applicationEnd=end)
             enriched.append(row)
+    if not enriched and not amended and kpss and llm is not None:
+        res = llm.extract_job(job["id"], job["title"], text, catalog, TURKEY)
+        if res:
+            if not res["kpss"]:
+                kpss = False
+            else:
+                res_end = res["applicationEnd"]
+                if res_end and not end:
+                    end = res_end
+                    if not start and published_day is not None:
+                        start = int(dt.datetime(published_day.year, published_day.month, published_day.day, 0, 0, 0, tzinfo=TURKEY).timestamp() * 1000)
+                use_single = len(res["rows"]) == 1
+                for key, rtitle, req, cond in res["rows"]:
+                    suffix = "" if use_single else f":{key}"
+                    row = job | req.fields() | cond | {
+                        "id": f"{job['id']}{suffix}",
+                        "title": rtitle[:240],
+                        "educationPage": 1,
+                        "educationMethod": "llm",
+                        "institution": institution[:180],
+                        "kpss": True,
+                        "deadline": 0,
+                    }
+                    if start and end:
+                        row.update(applicationStart=start, applicationEnd=end)
+                    enriched.append(row)
     if not enriched and not amended:
         updated_parent = dict(job) | common_cond
         updated_parent["kpss"] = kpss
@@ -335,7 +362,7 @@ def enrichment(job, document, catalog, ocr):
     return enriched, report
 
 
-def enrich_gazette(jobs, checked, ocr, documents, pdfs=None):
+def enrich_gazette(jobs, checked, ocr, documents, pdfs=None, llm=None):
     catalog = Catalog(CATALOG)
     inputs = []
     for job in jobs.values():
@@ -348,7 +375,7 @@ def enrich_gazette(jobs, checked, ocr, documents, pdfs=None):
         if document is None:
             data = (pdfs / name).read_bytes() if pdfs is not None else fetch(job["url"], 24_000_000)
             document = Document(data)
-        return enrichment(job, document, catalog, ocr)
+        return enrichment(job, document, catalog, ocr, llm=llm)
 
     report = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -394,8 +421,15 @@ def update(previous, now, ocr):
     documents = {}
     catalog = Catalog(CATALOG)
     sbb_cache = _portal_cache(previous, "sbb:") if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else {}
+    kariyer_cache = {}
+    if previous.get("gazetteEducationVersion") == EDUCATION_VERSION:
+        for job in previous.get("portalJobs", ()):
+            if job.get("id", "").startswith("kariyer:") and job.get("educationMethod") == "llm":
+                root_role = ":".join(job["id"].split(":")[:3])
+                kariyer_cache.setdefault(root_role, []).append(job)
     iskur_cache = _portal_cache(previous, "iskur:") if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else {}
     notice_cache = _portal_cache(previous, "notice:") if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else {}
+    llm = LlmExtractor(already_checked=previous.get("llmChecked", ()))
 
     portal_jobs_map = {}
 
@@ -404,11 +438,11 @@ def update(previous, now, ocr):
             pool.submit(police, today): ("core", POLICE),
             pool.submit(gazette, today, checked, documents, ocr): ("core", GAZETTE),
             pool.submit(bik, today): ("core", BIK),
-            pool.submit(collect_sbb, today, TURKEY, catalog, ocr, sbb_cache): ("portal", SBB),
-            pool.submit(collect_kariyer, now, TURKEY, catalog, ocr): ("portal", KARIYER),
-            pool.submit(collect_iskur, today, TURKEY, catalog, ocr, iskur_cache): ("portal", ISKUR),
+            pool.submit(collect_sbb, today, TURKEY, catalog, ocr, sbb_cache, llm): ("portal", SBB),
+            pool.submit(collect_kariyer, now, TURKEY, catalog, ocr, kariyer_cache, llm): ("portal", KARIYER),
+            pool.submit(collect_iskur, today, TURKEY, catalog, ocr, iskur_cache, llm): ("portal", ISKUR),
             pool.submit(collect_osym_guides, today, TURKEY, CATALOG): ("portal_list", OSYM),
-            pool.submit(collect_institution_notices, today, TURKEY, catalog, ocr, notice_cache): ("portal_list", "Kurum Duyuruları"),
+            pool.submit(collect_institution_notices, today, TURKEY, catalog, ocr, notice_cache, llm): ("portal_list", "Kurum Duyuruları"),
         }
         for future in concurrent.futures.as_completed(tasks):
             kind, source = tasks[future]
@@ -443,7 +477,10 @@ def update(previous, now, ocr):
     retention = (today - dt.timedelta(days=60)).isoformat()
     # Avoid downloading expired notices from old feeds and keep only the recent cache.
     jobs = {key: job for key, job in jobs.items() if job["day"] >= retention or job["deadline"] >= updated_at}
-    report = enrich_gazette(jobs, education_checked, ocr, documents)
+    report = enrich_gazette(jobs, education_checked, ocr, documents, llm=llm)
+    if llm.calls:
+        note = f" ({llm.disabled_reason})" if llm.disabled_reason else ""
+        print(f"Gemini LLM yedek · {llm.calls} çağrı{note}")
     for row in report:
         if row["state"] != "read":
             print(f"{GAZETTE} · {row['id']} · {row.get('error', 'PDF kısmen okundu')}")
@@ -467,6 +504,7 @@ def update(previous, now, ocr):
         "gazetteChecked": sorted(name for name in checked if name[:8] >= cutoff),
         "gazetteEducationChecked": sorted(name for name in education_checked if name[:8] >= retention.replace("-", "")),
         "gazetteEducationVersion": EDUCATION_VERSION,
+        "llmChecked": sorted(llm.checked)[-1500:],
     }
 
 

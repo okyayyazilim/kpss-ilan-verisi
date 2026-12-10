@@ -136,7 +136,41 @@ def _parse_sbb_range(range_text, published_day, today):
     return _milliseconds(start_d, 0, 0, 0, tz), _milliseconds(end_d, 23, 59, 59, tz)
 
 
-def _enrich_pdf_bytes(raw_bytes, base_job, catalog, ocr, timezone, published_day=None):
+def _apply_llm_rows(llm, root_id, base_job, text, catalog, timezone, published_day=None):
+    if llm is None:
+        return None
+    res = llm.extract_job(root_id, base_job["title"], text, catalog, timezone)
+    if not res:
+        return None
+    updated_base = dict(base_job)
+    updated_base["kpss"] = res["kpss"]
+    if res["applicationEnd"] and not updated_base.get("applicationEnd"):
+        end_ms = res["applicationEnd"]
+        start_ms = updated_base.get("applicationStart") or (
+            int(dt.datetime(published_day.year, published_day.month, published_day.day, 0, 0, 0, tzinfo=timezone).timestamp() * 1000)
+            if published_day else 0
+        )
+        updated_base["applicationStart"] = start_ms
+        updated_base["applicationEnd"] = end_ms
+        if not updated_base.get("deadline"):
+            updated_base["deadline"] = end_ms
+    if not res["rows"]:
+        return [updated_base]
+    out = []
+    use_single = len(res["rows"]) == 1
+    for key, rtitle, req, cond in res["rows"]:
+        suffix = "" if use_single else f":{key}"
+        out.append(updated_base | req.fields() | cond | {
+            "id": f"{root_id}{suffix}",
+            "title": rtitle[:240],
+            "educationPage": 1,
+            "educationMethod": "llm",
+            "kpss": res["kpss"],
+        })
+    return out
+
+
+def _enrich_pdf_bytes(raw_bytes, base_job, catalog, ocr, timezone, published_day=None, llm=None):
     document = Document(raw_bytes)
     document.read_images(ocr, document.images)
     text = "\n".join(document.text(i) for i in range(len(document.pages)))
@@ -181,10 +215,13 @@ def _enrich_pdf_bytes(raw_bytes, base_job, catalog, ocr, timezone, published_day
                     "kpss": True,
                 })
             return out
+        llm_rows = _apply_llm_rows(llm, base_job["id"], base_job | doc_cond, text, catalog, timezone, published_day)
+        if llm_rows:
+            return llm_rows
     return [base_job | doc_cond | {"kpss": kpss}]
 
 
-def collect_sbb(today, timezone, catalog, ocr, cache):
+def collect_sbb(today, timezone, catalog, ocr, cache, llm=None):
     with tempfile.TemporaryDirectory(prefix="sbb-cookies-") as tmp:
         jar = Path(tmp) / "cookies.txt"
         raw = fetch_url(SBB_URL, maximum=3_000_000, cookie_jar=jar).decode("utf-8", errors="replace")
@@ -245,7 +282,7 @@ def collect_sbb(today, timezone, catalog, ocr, cache):
                 try:
                     data = fetch_url(url, maximum=18_000_000, cookie_jar=jar, referer=SBB_URL)
                     if data.startswith(b"%PDF-"):
-                        enriched = _enrich_pdf_bytes(data, base, catalog, ocr, timezone, published)
+                        enriched = _enrich_pdf_bytes(data, base, catalog, ocr, timezone, published, llm=llm)
                         for r in enriched:
                             if not r.get("applicationEnd") and end:
                                 r["applicationStart"] = start
@@ -260,7 +297,8 @@ def collect_sbb(today, timezone, catalog, ocr, cache):
                                 suffix = "" if len(reqs) == 1 else f":{req.level.lower()}"
                                 jobs.append(base | req.fields() | {"id": f"{sid}{suffix}"})
                         else:
-                            jobs.append(base)
+                            llm_rows = _apply_llm_rows(llm, sid, base, text, catalog, timezone, published)
+                            jobs.extend(llm_rows if llm_rows else [base])
                 except Exception:
                     jobs.append(base)
         return jobs, True
@@ -287,7 +325,8 @@ def _kariyer_title_programs(title, catalog, body_text=""):
     return catalog.requirements(cleaned) or catalog.requirements(f"{cleaned} mezun olmak")
 
 
-def collect_kariyer(now_dt, timezone, catalog, ocr):
+def collect_kariyer(now_dt, timezone, catalog, ocr, cache=None, llm=None):
+    cache = cache or {}
     now_ms = int(now_dt.timestamp() * 1000)
     raw = fetch_url(
         KARIYER_LIST_URL,
@@ -390,17 +429,28 @@ def collect_kariyer(now_dt, timezone, catalog, ocr):
                     except Exception:
                         pass
             rkey = stable_id(title, sub.get("unvan") or "", str(idx), metin[:100])
+            role_id = f"{job['id']}:{rkey}"
             _, role_end = application_times(metin, timezone)
             deadline = min(role_end, job["deadline"]) if role_end and role_end > now_ms else job["deadline"]
             role_cond = extract_conditions(metin, title=title)
             if not reqs:
-                roles.append(clean_base | role_cond | {
-                    "id": f"{job['id']}:{rkey}",
-                    "title": title[:240],
-                    "deadline": deadline,
-                    "applicationEnd": deadline,
-                    "kpss": kpss,
-                })
+                cached_llm = cache.get(role_id)
+                if cached_llm:
+                    for cr in cached_llm:
+                        roles.append(clean_base | cr | {"deadline": deadline, "applicationEnd": deadline, "url": job["url"]})
+                    continue
+                llm_rows = _apply_llm_rows(llm, role_id, clean_base | role_cond | {"title": title[:240], "kpss": kpss}, metin, catalog, timezone) if kpss else None
+                if llm_rows:
+                    for lr in llm_rows:
+                        roles.append(lr | {"deadline": deadline, "applicationEnd": deadline})
+                else:
+                    roles.append(clean_base | role_cond | {
+                        "id": role_id,
+                        "title": title[:240],
+                        "deadline": deadline,
+                        "applicationEnd": deadline,
+                        "kpss": kpss,
+                    })
             else:
                 # Merge per level when table PDF returned multiple rows, or keep distinct levels.
                 by_lvl = {}
@@ -434,7 +484,7 @@ def collect_kariyer(now_dt, timezone, catalog, ocr):
     return out, True
 
 
-def collect_iskur(today, timezone, catalog, ocr, cache):
+def collect_iskur(today, timezone, catalog, ocr, cache, llm=None):
     raw = fetch_url(ISKUR_URL, maximum=3_000_000).decode("utf-8", errors="replace")
     regions = re.findall(
         r"<g\b[^>]*id=['\"]([^'\"]+)['\"][^>]*data-plakakodu=['\"](\d+)['\"][^>]*data-iladi=['\"]([^'\"]+)['\"][^>]*data-count=['\"](\d+)['\"]",
@@ -503,7 +553,7 @@ def collect_iskur(today, timezone, catalog, ocr, cache):
                 try:
                     pdata = fetch_url(attachment, maximum=12_000_000)
                     if pdata.startswith(b"%PDF-"):
-                        enriched = _enrich_pdf_bytes(pdata, base, catalog, ocr, timezone, today)
+                        enriched = _enrich_pdf_bytes(pdata, base, catalog, ocr, timezone, today, llm=llm)
                         for r in enriched:
                             r["deadline"] = end_ms
                             r["applicationEnd"] = end_ms
@@ -746,7 +796,7 @@ def _extract_notice_day(text, today):
     return None
 
 
-def collect_institution_notices(today, timezone, catalog, ocr, cache):
+def collect_institution_notices(today, timezone, catalog, ocr, cache, llm=None):
     jobs = []
     now_ms = int(dt.datetime.now(timezone).timestamp() * 1000)
     for source_name, list_url, pattern in NOTICE_SOURCES:
@@ -810,12 +860,13 @@ def collect_institution_notices(today, timezone, catalog, ocr, cache):
                 try:
                     pdata = fetch_url(purl, maximum=12_000_000)
                     if pdata.startswith(b"%PDF-"):
-                        enriched = _enrich_pdf_bytes(pdata, base, catalog, ocr, timezone, today)
+                        enriched = _enrich_pdf_bytes(pdata, base, catalog, ocr, timezone, today, llm=llm)
                         jobs.extend(enriched)
                         parsed_pdf = True
                         break
                 except Exception:
                     pass
             if not parsed_pdf:
-                jobs.append(base)
+                llm_rows = _apply_llm_rows(llm, nid, base, detail_txt, catalog, timezone, real_day or today) if base["kpss"] else None
+                jobs.extend(llm_rows if llm_rows else [base])
     return jobs
