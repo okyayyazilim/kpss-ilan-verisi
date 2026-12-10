@@ -1,0 +1,8 @@
+{
+  "name": "kpss-ilan-akisi",
+  "private": true,
+  "dependencies": {
+    "@tesseract.js-data/tur": "1.0.0",
+    "tesseract.js": "7.0.0"
+  }
+}

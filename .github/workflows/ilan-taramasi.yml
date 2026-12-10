@@ -9,6 +9,13 @@ on:
     branches: [main]
     paths:
       - update_feed.py
+      - education.py
+      - gazette_pdf.py
+      - ocr.cjs
+      - package.json
+      - package-lock.json
+      - public_job_programs.json
+      - test_education.py
       - requirements.txt
       - .github/workflows/ilan-taramasi.yml
 
@@ -22,13 +29,24 @@ concurrency:
 jobs:
   tara:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v6.0.2
-      - name: PDF okuyucuyu kur
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: PDF araçlarını kur
         run: python -m pip install -r requirements.txt
+      - name: Türkçe OCR motorunu kur
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Bölüm eşleştirmesini doğrula
+        run: python -m unittest -v
       - name: İlan akışını oluştur
         run: python update_feed.py
       - name: Güncel akışı yayımla

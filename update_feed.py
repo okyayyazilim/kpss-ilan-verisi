@@ -1,18 +1,18 @@
 """Read public recruitment notices and publish their verified metadata."""
 
+import argparse
 import concurrent.futures
 import datetime as dt
-import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-from pypdf import PdfReader
+from education import Catalog, fold
+from gazette_pdf import Document, Ocr, application_times, verified_positions
 
 
 TURKEY = dt.timezone(dt.timedelta(hours=3))
@@ -21,6 +21,10 @@ GAZETTE = "Resmî Gazete"
 BIK = "ilan.gov.tr · Basın İlan Kurumu"
 POLICE_LIST_PATH = "/Content/DuyuruListele?Adet=30&DilKodu=1"
 BIK_LIST = "https://www.ilan.gov.tr/ilan/kategori/8/kamu-akademik-personel?aci=16&currentPage=0"
+GAZETTE_PDF = re.compile(
+    r"https://(?:www\.)?resmigazete\.gov\.tr/ilanlar/eskiilanlar/20\d{2}/\d{2}/(20\d{6}-4-\d+\.pdf)"
+)
+CATALOG = Path(__file__).with_name("public_job_programs.json")
 LEVELS = {
     "herhangi bir lisans programindan mezun olmak": "LISANS",
     "herhangi bir on lisans programindan mezun olmak": "ON_LISANS",
@@ -28,15 +32,11 @@ LEVELS = {
 }
 
 
-def fold(text):
-    text = unicodedata.normalize("NFD", text.lower().replace("ı", "i"))
-    return re.sub("[^a-z0-9]+", " ", "".join(c for c in text if not unicodedata.combining(c))).strip()
-
-
 def fetch(address, maximum=2_000_000):
     executable = (Path(os.environ["SystemRoot"]) / "System32" / "curl.exe") if os.name == "nt" else "curl"
     result = subprocess.run(
         [str(executable), "--fail", "--silent", "--show-error", "--proto", "=https",
+         "--http1.1",
          "--connect-timeout", "10", "--max-time", "22", "--retry", "1", "--retry-max-time", "30",
          "--max-filesize", str(maximum),
          "--user-agent", "KPSSSayaci (Kamu Ilanlari)", address],
@@ -163,14 +163,14 @@ def bik(today):
 
 
 def gazette_attachment(address, day):
-    raw = fetch(address, 24_000_000)
-    if not raw.startswith(b"%PDF-"):
-        raise ValueError("Resmî Gazete PDF biçimi değişti")
-    reader = PdfReader(io.BytesIO(raw))
-    pages = [page.extract_text() or "" for page in reader.pages[:12]]
-    content = "\n".join(pages)
-    if len(re.sub(r"\s", "", content)) < 30:
-        raise ValueError("PDF metni okunamadı")
+    document = Document(fetch(address, 24_000_000))
+    return document, day, address
+
+
+def gazette_notice(document, day, address, ocr):
+    if not any(hiring(line) for text in document.pages[:2] for line in text.splitlines()):
+        document.read_images(ocr, [index for index in document.images if index < 2])
+    content = "\n".join(document.text(index) for index in range(min(12, len(document.pages))))
     lines = [line.strip() for line in content.splitlines() if line.strip()][:85]
     title = next((line for line in lines if hiring(line)), None)
     if title is None:
@@ -179,10 +179,12 @@ def gazette_attachment(address, day):
     if title is None:
         return None
     name = address.rsplit("/", 1)[-1]
-    return make_job(f"rg:{name}", GAZETTE, title, address, day, content)
+    job = make_job(f"rg:{name}", GAZETTE, title, address, day, content)
+    # Each table row supplies its own graduation requirements.
+    return job | {"level": "", "allPrograms": False}
 
 
-def gazette(today, checked):
+def gazette(today, checked, documents, ocr):
     jobs = []
     complete = True
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -203,10 +205,12 @@ def gazette(today, checked):
                 for future in concurrent.futures.as_completed(results):
                     document = results[future]
                     try:
-                        job = future.result()
-                        checked.add(document)
+                        pdf, day, address = future.result()
+                        job = gazette_notice(pdf, day, address, ocr)
                         if job:
+                            documents[document] = pdf
                             jobs.append(job)
+                        checked.add(document)
                     except Exception as error:
                         print(f"{GAZETTE} {document} · {error}")
                         complete = False
@@ -216,16 +220,93 @@ def gazette(today, checked):
     return jobs, complete
 
 
-def update(previous, now):
+def enrichment(job, document, catalog, ocr):
+    document.read_images(ocr, document.images)
+    text = "\n".join(document.text(index) for index in range(len(document.pages)))
+    amended = re.search(r"\b(?:duzeltilmistir|ilan duzeltmesi|ilan iptali)\b", fold(text))
+    positions = [] if amended else document.positions()
+    rows = list(verified_positions(positions, catalog))
+    institution = next((line.strip().rstrip(":") for line in text.splitlines()[:16]
+                        if re.search(r"(?:rektörlüğünden|başkanlığından|bakanlığından|müdürlüğünden)\s*:", line, re.I)), "")
+    start, end = application_times(text, TURKEY)
+    use_parent = len(positions) == len(rows) == 1 and rows[0][1].method == "table"
+    enriched = []
+    for key, position, requirement in rows:
+        row = job | requirement.fields() | {
+            "id": job["id"] if use_parent else f"{job['id']}:{key}",
+            "title": position.title[:240],
+            "educationPage": position.page,
+            "educationMethod": position.method,
+            "institution": institution[:180],
+            "deadline": 0,
+        }
+        if start and end:
+            row.update(applicationStart=start, applicationEnd=end)
+        enriched.append(row)
+    report = {
+        "id": job["id"],
+        "state": "read",
+        "pages": len(document.pages),
+        "ocrPages": len(document.images),
+        "ocrReadablePages": sum(document.has_ocr_text(index) for index in document.images),
+        "positions": len(positions),
+        "verified": len(enriched),
+    }
+    unread = any(not document.ocr_pages.get(index) for index in document.images)
+    if unread:
+        report["state"] = "partial"
+    return enriched, report
+
+
+def enrich_gazette(jobs, checked, ocr, documents, pdfs=None):
+    catalog = Catalog(CATALOG)
+    inputs = []
+    for job in jobs.values():
+        match = GAZETTE_PDF.fullmatch(job["url"])
+        if match and job["source"] == GAZETTE and job["id"] == f"rg:{match[1]}" and match[1] not in checked:
+            inputs.append((job, match[1]))
+
+    def process(job, name):
+        document = documents.pop(name, None)
+        if document is None:
+            data = (pdfs / name).read_bytes() if pdfs is not None else fetch(job["url"], 24_000_000)
+            document = Document(data)
+        return enrichment(job, document, catalog, ocr)
+
+    report = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        pending = {pool.submit(process, job, name): (job, name) for job, name in inputs}
+        for future in concurrent.futures.as_completed(pending):
+            job, name = pending[future]
+            try:
+                rows, item = future.result()
+                if item["state"] == "read":
+                    checked.add(name)
+                jobs.update((row["id"], row) for row in rows)
+                report.append(item)
+            except Exception as error:
+                report.append({"id": job["id"], "state": "error", "error": str(error)[:220]})
+    return sorted(report, key=lambda row: row["id"])
+
+
+def set_deadlines(jobs, now):
+    for job in jobs.values():
+        if "applicationEnd" in job:
+            job["deadline"] = job["applicationEnd"] if now >= job["applicationStart"] else 0
+
+
+def update(previous, now, ocr):
     today = now.date()
     checked = set(previous.get("gazetteChecked", ()))
     jobs = {job["id"]: job for job in previous.get("jobs", [])}
-    statuses = previous.get("sources", {})
+    statuses = dict(previous.get("sources", {}))
     updated_at = milliseconds(now)
+    education_checked = set(previous.get("gazetteEducationChecked", ()))
+    documents = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         tasks = {
             pool.submit(police, today): POLICE,
-            pool.submit(gazette, today, checked): GAZETTE,
+            pool.submit(gazette, today, checked, documents, ocr): GAZETTE,
             pool.submit(bik, today): BIK,
         }
         for future in concurrent.futures.as_completed(tasks):
@@ -240,6 +321,17 @@ def update(previous, now):
             last = updated_at if complete else statuses.get(source, {}).get("lastSuccess", 0)
             statuses[source] = {"lastSuccess": last, "issue": not complete}
     retention = (today - dt.timedelta(days=60)).isoformat()
+    # Avoid downloading expired notices from old feeds and keep only the recent cache.
+    jobs = {key: job for key, job in jobs.items() if job["day"] >= retention or job["deadline"] >= updated_at}
+    report = enrich_gazette(jobs, education_checked, ocr, documents)
+    for row in report:
+        if row["state"] != "read":
+            print(f"{GAZETTE} · {row['id']} · {row.get('error', 'PDF kısmen okundu')}")
+    if any(row["state"] != "read" for row in report):
+        previous_gazette = previous.get("sources", {}).get(GAZETTE, {})
+        statuses[GAZETTE] = {"lastSuccess": previous_gazette.get("lastSuccess", 0), "issue": True}
+    print(f"{GAZETTE} · {len(report)} PDF'de {sum(row.get('verified', 0) for row in report)} doğrulanmış kadro")
+    set_deadlines(jobs, updated_at)
     active = [job for job in jobs.values() if job["deadline"] >= updated_at or
               (not job["deadline"] and job["day"] >= retention)]
     cutoff = (today - dt.timedelta(days=3)).strftime("%Y%m%d")
@@ -248,13 +340,43 @@ def update(previous, now):
         "sources": statuses,
         "jobs": sorted(active, key=lambda job: (job["day"], job["id"]), reverse=True)[:2000],
         "gazetteChecked": sorted(name for name in checked if name[:8] >= cutoff),
+        "gazetteEducationChecked": sorted(name for name in education_checked if name[:8] >= retention.replace("-", "")),
     }
 
 
-if __name__ == "__main__":
-    file = Path("ilanlar.json")
-    previous = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
-    data = update(previous, dt.datetime.now(TURKEY))
+def write_feed(file, data):
     pending = file.with_suffix(".tmp")
-    pending.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    payload = (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(payload) > 1_000_000 or len(data["jobs"]) > 2000:
+        raise ValueError("İlan akışı Android uygulamasının boyut sınırını aşıyor")
+    pending.write_bytes(payload)
     pending.replace(file)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", type=Path, default=Path("ilanlar.json"))
+    parser.add_argument("--output", type=Path, default=Path("ilanlar.json"))
+    parser.add_argument("--replay-pdfs", type=Path, help="Use a local PDF snapshot and preserve its source timestamps.")
+    parser.add_argument("--report", type=Path, help="Write the PDF verification report when replaying.")
+    args = parser.parse_args()
+    if args.replay_pdfs and not args.input.is_file():
+        parser.error("--replay-pdfs requires an existing --input feed")
+    previous = json.loads(args.input.read_text(encoding="utf-8")) if args.input.is_file() else {}
+    with Ocr() as ocr:
+        if args.replay_pdfs:
+            jobs = {job["id"]: job for job in previous["jobs"]}
+            checked = set()
+            report = enrich_gazette(jobs, checked, ocr, {}, args.replay_pdfs)
+            set_deadlines(jobs, previous["updatedAt"])
+            data = previous | {"jobs": list(jobs.values()), "gazetteEducationChecked": sorted(checked)}
+            if args.report:
+                args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"{len(report)} PDF · {sum(row.get('verified', 0) for row in report)} doğrulanmış kadro")
+        else:
+            data = update(previous, dt.datetime.now(TURKEY), ocr)
+    write_feed(args.output, data)
+
+
+if __name__ == "__main__":
+    main()

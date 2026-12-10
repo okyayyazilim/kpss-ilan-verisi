@@ -4,4 +4,10 @@ Bu depo, KPSS Sayacı'nın tamamlayıcı ilan akışını yayımlar. Günlük i�
 
 Tarayıcı, Polis Akademisi'nin kamuya açık duyuru listesini ve Resmî Gazete'nin çeşitli ilanlar bölümündeki PDF eklerini okur. ilan.gov.tr kategori yanıtında doğrudan ilan bağlantısı bulunursa kayıtları işler. Erişilemeyen veya okunamayan kaynaklar için `ilanlar.json` son başarılı kontrol zamanını saklar ve eksik kontrolü işaretler. Dosyada ilan başlığı, tarih, doğrulanabilen mezuniyet şartı ve resmî bağlantı bulunur.
 
+Resmî Gazete PDF'lerinde kadro satırları ayrı değerlendirilir. Metin katmanı eksik görüntü sayfaları yerel Türkçe OCR'dan geçirilir. Kadro ve mezuniyet şartı birbirine bağlanabildiğinde derece ve bölüm anahtarları `ilanlar.json` dosyasına yazılır. Belirsiz şartlar eşleşme olarak yayımlanmaz. JSON, doğrulanan kadrolar için PDF sayfasını ve okuma yöntemini de saklar. Uygulama, kullanıcının seçtiği bölümü telefonunda eşleştirir.
+
+`public_job_programs.json`, Android projesindeki `app/src/main/assets/public_job_programs.json` ile aynı katalogdur. Android kataloğu değiştiğinde akışın kopyasını da güncelleyin.
+
+Yerel doğrulama için depo dizininde `python -m pip install -r requirements.txt`, `npm ci --ignore-scripts` ve `python -m unittest -v` komutlarını çalıştırın. Bir akış anlık görüntüsündeki PDF'leri ağ kullanmadan doğrulamak için dosyaları resmî dosya adlarıyla bir dizine koyup `python update_feed.py --input ilanlar.json --output aday-ilanlar.json --replay-pdfs <pdf-dizini> --report kontrol.json` komutunu kullanın.
+
 Android derlemesinde `kpssPublicJobRepository` Gradle özelliğine `hesap/depo` değerini girin. Uygulama deponun `main` dalındaki `ilanlar.json` dosyasını okur.
