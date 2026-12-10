@@ -34,12 +34,23 @@ CONDITION_HEADERS = {
     "ilan sarti", "ilan sartlari", "ozel kosullar", "nitelik ve ozel sartlar", "ozel nitelikler",
     "nitelik aciklamasi",
 }
-EDUCATION_HEADERS = {"ogrenim durumu", "mezuniyet", "egitim durumu", "mezuniyet durumu", "ogrenim"}
+EDUCATION_HEADERS = {
+    "ogrenim durumu", "mezuniyet", "egitim durumu", "mezuniyet durumu", "ogrenim",
+    "basvuru turu", "puan turu", "kpss puan turu", "kpss",
+}
 CODE_HEADERS = {
     "sira no", "sira", "ilan no", "ilan numarasi", "ilan kodu", "pozisyon kodu", "kadro kodu", "kadro no",
     "unvan kodu", "ilan sira no", "ilan detay no", "s no", "sno", "basvuru no",
 }
-SUBJECT_HEADERS = {"bolum", "bolumu", "bolum anabilim dali program", "bolum ana bilim dali program", "program"}
+SUBJECT_HEADERS = {
+    "bolum", "bolumu", "bolumler", "bolumleri", "bolum anabilim dali program",
+    "bolum ana bilim dali program", "program", "ogrenim dali", "mezun olunan bolum", "mezuniyet bolumu",
+    "fakulte", "fakultesi", "fakulteler", "fakulteleri",
+}
+TURKISH_MONTHS = {
+    "ocak": 1, "subat": 2, "mart": 3, "nisan": 4, "mayis": 5, "haziran": 6,
+    "temmuz": 7, "agustos": 8, "eylul": 9, "ekim": 10, "kasim": 11, "aralik": 12,
+}
 POSITION_CODE = re.compile(r"[A-ZÇĞİÖŞÜ]{0,8}[- ./]?\d{1,8}(?:[./-]\d{1,8}){0,2}", re.I)
 LEVEL_HINTS = {"lisans": "LISANS", "on lisans": "ON_LISANS", "onlisans": "ON_LISANS",
                "ortaogretim": "ORTAOGRETIM", "lise": "ORTAOGRETIM"}
@@ -312,13 +323,28 @@ def table_header(cells):
         headers = [fold(cell or "") for cell in row]
         title_columns = [column for column, name in enumerate(headers) if name in POSITION_HEADERS]
         condition_columns = [column for column, name in enumerate(headers) if name in CONDITION_HEADERS]
-        if len(title_columns) != 1 or len(condition_columns) != 1:
-            continue
-        code = next((column for column, name in enumerate(headers) if name in CODE_HEADERS), None)
         subject = next((column for column, name in enumerate(headers) if name in SUBJECT_HEADERS), None)
         education = next((column for column, name in enumerate(headers) if name in EDUCATION_HEADERS), None)
-        return index, Columns(title_columns[0], condition_columns[0], code, subject, education)
+        code = next((column for column, name in enumerate(headers) if name in CODE_HEADERS), None)
+        if len(title_columns) == 1 and len(condition_columns) == 1:
+            return index, Columns(title_columns[0], condition_columns[0], code, subject, education)
+        if subject is not None and (education is not None or len(title_columns) == 1 or len(condition_columns) == 1):
+            title_col = title_columns[0] if len(title_columns) == 1 else subject
+            cond_col = condition_columns[0] if len(condition_columns) == 1 else subject
+            return index, Columns(title_col, cond_col, code, subject, education)
     return None
+
+
+def _infer_kpss_level(text):
+    folded = fold(text)
+    found = set()
+    if re.search(r"\b(?:kpss\s*p\s*94|p\s*94)\b", folded):
+        found.add("ORTAOGRETIM")
+    if re.search(r"\b(?:kpss\s*p\s*93|p\s*93)\b", folded):
+        found.add("ON_LISANS")
+    if re.search(r"\b(?:kpss\s*p\s*(?:[1-8]\d?|9[0-2]?)|kpssp\s*(?:[1-8]\d?|9[0-2]?))\b", folded):
+        found.add("LISANS")
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def column_positions(cells, columns, page, continuation=False, method="table"):
@@ -327,7 +353,7 @@ def column_positions(cells, columns, page, continuation=False, method="table"):
         title = " ".join((data[columns.title] or "").split())
         conditions = data[columns.conditions] or ""
         education = (data[columns.education] or "") if columns.education is not None else ""
-        level_hint = LEVEL_HINTS.get(fold(education))
+        level_hint = LEVEL_HINTS.get(fold(education)) or _infer_kpss_level(education) or _infer_kpss_level(conditions)
         if education and level_hint is None:
             conditions = f"- {education}\n- {conditions}" if conditions else education
         code = re.sub(r"\s+", "", data[columns.code] or "") if columns.code is not None else ""
@@ -350,7 +376,9 @@ def column_positions(cells, columns, page, continuation=False, method="table"):
             POSITION_CODE.fullmatch(code) if columns.code is not None else subject and conditions
         )):
             continue
-        if not code and subject and fold(subject) != fold(title):
+        if columns.title == columns.subject:
+            title = f"Kadro · {title}" if len(title) > 80 else title
+        elif not code and subject and fold(subject) != fold(title):
             title = f"{title} · {subject}"
         current = Position(code, title, conditions, page, method, level_hint)
     if current:
@@ -414,31 +442,186 @@ def scoped_positions(text, page, method, section):
 
 def verified_positions(positions, catalog):
     groups = {}
-    for position in positions:
-        identity = fold(position.code).replace(" ", "") if position.code else fold(position.title)
+    for index, position in enumerate(positions):
+        if position.code:
+            code_norm = fold(position.code).replace(" ", "")
+            identity = f"{code_norm}:{fold(position.title)}" if code_norm.isdigit() else code_norm
+        else:
+            # Uncoded rows (e.g. separate department tables) are distinct positions unless merged in table extraction.
+            identity = f"{fold(position.title)}:{position.page}:{index}"
         groups.setdefault(identity, []).append(position)
     for identity, group in groups.items():
+        if len(group) == 1:
+            pos = group[0]
+            reqs = catalog.requirements(pos.conditions, pos.level_hint)
+            if not reqs:
+                continue
+            base = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
+            for req in reqs:
+                code = base if len(reqs) == 1 else f"{base}-{req.level.lower()}"
+                yield code, pos, req
+            continue
         requirements = {catalog.requirement(position.conditions, position.level_hint) for position in group}
         if len(requirements) == 1 and None not in requirements and len({fold(row.title) for row in group}) == 1:
             code = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
             yield code, group[0], requirements.pop()
 
 
-def application_times(text, timezone):
-    def read(label):
-        dates = re.findall(
-            rf"{label}[ \t]*:?[ \t]*(\d{{1,2}}[./]\d{{1,2}}[./]20\d{{2}})"
-            r"[ \t]*(?:[-–]|saat)?[ \t]*(\d{1,2}[:.]\d{2})(?!\d)", text, re.IGNORECASE,
-        )
-        if len(set(dates)) != 1:
-            return 0
-        day, clock = dates[0]
+def _parse_date(date_str, default_year=None, default_month=None):
+    cleaned = date_str.strip()
+    m = re.fullmatch(r"(\d{1,2})[./](\d{1,2})[./](20\d{2})", cleaned)
+    if m:
         try:
-            result = dt.datetime.strptime(day.replace("/", ".") + " " + clock.replace(".", ":"), "%d.%m.%Y %H:%M")
-            return int(result.replace(tzinfo=timezone).timestamp() * 1000)
+            return dt.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
         except ValueError:
-            return 0
+            return None
+    parts = fold(cleaned).split()
+    if len(parts) == 3 and parts[0].isdigit() and parts[1] in TURKISH_MONTHS and parts[2].isdigit():
+        try:
+            return dt.date(int(parts[2]), TURKISH_MONTHS[parts[1]], int(parts[0]))
+        except ValueError:
+            return None
+    if len(parts) == 2 and parts[0].isdigit() and parts[1] in TURKISH_MONTHS and default_year:
+        try:
+            return dt.date(default_year, TURKISH_MONTHS[parts[1]], int(parts[0]))
+        except ValueError:
+            return None
+    if len(parts) == 1 and parts[0].isdigit() and default_year and default_month:
+        try:
+            return dt.date(default_year, default_month, int(parts[0]))
+        except ValueError:
+            return None
+    return None
 
-    start = read(r"başvuru başlangıç tarihi(?: ve saati)?")
-    end = read(r"son başvuru tarihi(?: ve saati)?")
+
+def _to_ms(day, clock_str, timezone, end_of_day=False):
+    hour, minute = 23, 59
+    if clock_str:
+        parts = re.split(r"\s*[:.]\s*", clock_str.strip())
+        hour, minute = int(parts[0]), int(parts[1])
+    elif not end_of_day:
+        hour, minute = 0, 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return 0
+    sec = 59 if ((end_of_day and not clock_str) or (hour == 23 and minute == 59)) else 0
+    return int(dt.datetime(day.year, day.month, day.day, hour, minute, sec, tzinfo=timezone).timestamp() * 1000)
+
+
+def application_times(text, timezone, published_day=None):
+    compact = " ".join(text.split())
+    date_pat = r"(\d{1,2}[./]\d{1,2}[./]20\d{2}|\d{1,2}\s+[A-Za-zÇĞİÖŞÜçğıöşü]+\s+20\d{2})"
+    partial_date_pat = r"(\d{1,2}[./]\d{1,2}[./]20\d{2}|\d{1,2}(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü]+)?(?:\s+20\d{2})?)"
+    time_pat = r"(?:(?:saat|saati)\s*:?\s*)?(\d{1,2}\s*[:.]\s*\d{2})(?!\d)"
+
+    def read_labeled(label, is_end):
+        matches = re.findall(
+            rf"{label}[ \t]*(?:olan)?[ \t]*:?[ \t]*{date_pat}"
+            rf"(?:[^.;\n]{{0,35}}?{time_pat})?",
+            compact, re.IGNORECASE,
+        )
+        parsed = []
+        for date_str, clock_str in matches:
+            day = _parse_date(date_str)
+            if not day:
+                continue
+            if not clock_str and is_end and re.search(rf"{re.escape(date_str)}[^.;\n]{{0,45}}mesai\s+(?:bitimi|saati\s+sonu)", compact, re.I):
+                clock_str = "17:30"
+            ms = _to_ms(day, clock_str, timezone, end_of_day=is_end)
+            if ms:
+                parsed.append(ms)
+        return parsed[0] if len(set(parsed)) == 1 else 0
+
+    start = read_labeled(r"başvuru başla(?:ngıç|yış) tarihi(?: ve saati)?", is_end=False)
+    end = read_labeled(r"(?:son başvuru|başvuru bitiş|son müracaat) tarihi(?: ve saati)?", is_end=True)
+
+    # Catch "DATE1 ... başlayıp ... DATE2 ... sona erecektir / (saat HH:MM)"
+    if not end:
+        started = re.search(
+            rf"(?:başvuru(?:lar)?|müracaat(?:lar)?)[^;\n]{{0,45}}?{date_pat}[^;\n]{{0,65}}?başlayıp[,]?\s*{date_pat}(?:[^;\n]{{0,55}}?(?:sona\s+erecek|kadar|itibaren)[^;\n]{{0,20}}?{time_pat})?",
+            compact, re.IGNORECASE,
+        )
+        if not started:
+            started = re.search(
+                rf"(?:başvuru(?:lar)?|müracaat(?:lar)?)[^;\n]{{0,45}}?{date_pat}[^;\n]{{0,65}}?başlayıp[,]?\s*{date_pat}(?:[^;\n]{{0,45}}?{time_pat})?",
+                compact, re.IGNORECASE,
+            )
+        if started:
+            p1, p2 = _parse_date(started.group(1)), _parse_date(started.group(2))
+            if p1 and p2 and p1 <= p2:
+                start = start or _to_ms(p1, None, timezone, end_of_day=False)
+                end = _to_ms(p2, started.group(3), timezone, end_of_day=True)
+
+    # Catch "Başvuru Tarihleri: DATE1 - DATE2" or "DATE1 - DATE2 tarihleri arasında"
+    if not end:
+        labeled_ranges = re.findall(
+            rf"(?:başvuru|müracaat)\s+tarih(?:i|leri)\s*:?\s*{partial_date_pat}\s*[-–—]\s*{date_pat}",
+            compact, re.IGNORECASE,
+        )
+        for d1, d2 in labeled_ranges:
+            p2 = _parse_date(d2)
+            p1 = _parse_date(d1, default_year=p2.year, default_month=p2.month) if p2 else None
+            if p1 and p2 and p1 <= p2:
+                start = start or _to_ms(p1, None, timezone, end_of_day=False)
+                end = _to_ms(p2, None, timezone, end_of_day=True)
+
+    if not end:
+        ranges = re.findall(
+            rf"{partial_date_pat}\s*[-–—]\s*{date_pat}\s*tarihleri\s+arasında(?:[^;\n]{{0,80}}?(?:bitiş\s+tarihinde|son\s+günü|sona\s+erecek\w*)[^;\n]{{0,20}}?{time_pat})?",
+            compact, re.IGNORECASE,
+        )
+        for d1, d2, clk in ranges:
+            p2 = _parse_date(d2)
+            p1 = _parse_date(d1, default_year=p2.year, default_month=p2.month) if p2 else None
+            if p1 and p2 and p1 <= p2:
+                start = start or _to_ms(p1, None, timezone, end_of_day=False)
+                end = _to_ms(p2, clk, timezone, end_of_day=True)
+
+    # Catch "başlayarak DATE2 (günü) mesai saati sonuna kadar / en geç DATE2"
+    if not end:
+        late = re.findall(
+            rf"(?:başlayarak|en geç|son günü olan)\s+{date_pat}(?:[^.\n]{{0,45}}?(?:kadar|sonuna kadar)\b)?(?:[^.\n]{{0,35}}?{time_pat})?",
+            compact, re.IGNORECASE,
+        )
+        parsed = []
+        for d, clk in late:
+            day = _parse_date(d)
+            if day:
+                if not clk and re.search(rf"{re.escape(d)}[^.\n]{{0,45}}mesai", compact, re.I):
+                    clk = "17:30"
+                parsed.append(_to_ms(day, clk, timezone, end_of_day=True))
+        if len(set(parsed)) == 1:
+            end = parsed[0]
+
+    # Relative to Resmî Gazete publication day: "yayım tarihinden itibaren 15 gün içinde"
+    if not end and published_day is not None:
+        rel = re.search(
+            r"(?:başvuru(?:lar)?|müracaat)[^.\n]{0,80}?(?:yayım(?:landığı)?|ilan)\s+tarih(?:in)?den\s+itibaren\s+(\d{1,2})\s*(?:\([^)]+\)\s*)?(?:takvim\s+|iş\s+)?gün"
+            r"|yayım(?:landığı)?\s+tarih(?:in)?den\s+itibaren\s+(\d{1,2})\s*(?:\([^)]+\)\s*)?(?:takvim\s+|iş\s+)?gün\s+(?:içinde|içerisinde|süresince|zarfında)",
+            compact, re.IGNORECASE,
+        )
+        if rel:
+            days = int(rel.group(1) or rel.group(2))
+            if 1 <= days <= 45:
+                end_day = published_day + dt.timedelta(days=days - 1)
+                clk_m = re.search(r"son başvuru günü saat\s*(\d{1,2}\s*[:.]\s*\d{2})", compact, re.I)
+                clk = clk_m.group(1) if clk_m else ("17:30" if "mesai" in compact.lower() else None)
+                end = _to_ms(end_day, clk, timezone, end_of_day=True)
+
+    if end and not start and published_day is not None:
+        candidate_start = _to_ms(published_day, None, timezone, end_of_day=False)
+        if candidate_start < end:
+            start = candidate_start
+
     return (start, end) if 0 < start < end else (0, 0)
+
+
+def is_kpss_notice(title, text=""):
+    combined = fold(f"{title} {text[:4000]}")
+    if re.search(r"\b(?:kpss\w*|ekpss|merkezi yerlestirme)\b", combined):
+        return True
+    if re.search(r"\b(?:ogretim uyesi|docent|profesor|dr ogr uyesi|doktor ogretim uyesi)\b", fold(title)):
+        return False
+    return bool(re.search(
+        r"\b(?:memur(?:u)?|zabita|itfaiye|sozlesmeli personel|657|4/b|4 b|uzman yardimci\w*|mufettis yardimci\w*|denetmen|pomem|pmyo|paem)\b",
+        combined,
+    ))

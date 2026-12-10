@@ -4,9 +4,10 @@ from PIL import Image, ImageDraw
 
 from education import Catalog
 from gazette_pdf import (
-    application_times, column_positions, labelled_positions, scanned_table_positions, scoped_positions,
-    table_header, table_positions, verified_positions,
+    application_times, column_positions, is_kpss_notice, labelled_positions,
+    scanned_table_positions, scoped_positions, table_header, table_positions, verified_positions,
 )
+from portals import _parse_sbb_range
 from raster_table import Word, recognize_cells, ruled_grids, table_image
 from spatial_table import recover_rows, spatial_rows
 from update_feed import CATALOG, TURKEY, set_deadlines
@@ -27,18 +28,26 @@ class GraduationMatchingTest(unittest.TestCase):
         self.assertIn("7101", verified["Zabıta Memuru"].programs)
         self.assertNotIn("3322", verified["Zabıta Memuru"].programs)
 
-    def test_scanned_roles_and_ambiguous_requirements(self):
+    def test_slash_aliases_and_acikogretim_variants_match(self):
+        rule = self.catalog.requirement("İşletme, Elektrik-Elektronik Mühendisliği lisans programlarının birinden mezun olmak.")
+        self.assertIsNotNone(rule)
+        self.assertIn("3226", rule.programs)  # İŞLETME / İŞLETMECİLİK
+        self.assertIn("4104", rule.programs)  # İŞLETME (AÇIKÖĞRETİM)
+        self.assertIn("3162", rule.programs)  # ELEKTRİK VE ELEKTRONİK MÜHENDİSLİĞİ / ELEKTRİK-ELEKTRONİK MÜHENDİSLİĞİ
+
+    def test_scanned_roles_and_multi_level_requirements(self):
         positions = list(labelled_positions(
             "MÜ-1- MÜHENDİS\na-Bilgisayar Mühendisliği lisans programından mezun olmak.\n"
             "MÜ-2- DESTEK PERSONELİ\na-Herhangi bir ortaöğretim kurumundan mezun olmak.\n"
             "MÜ-3- DESTEK PERSONELİ\na-Ortaöğretim veya ön lisans mezunu olmak.", 3, "ocr"
         ))
         verified = {position.code: rule for _, position, rule in verified_positions(positions, self.catalog)}
-        self.assertEqual({"MÜ-1", "MÜ-2"}, verified.keys())
+        self.assertEqual({"MÜ-1", "MÜ-2", "MÜ-3"}, verified.keys())
         self.assertEqual("LISANS", verified["MÜ-1"].level)
-        self.assertEqual("ORTAOGRETIM", verified["MÜ-2"].level)
+        self.assertEqual(("ORTAOGRETIM",), verified["MÜ-2"].levels)
         self.assertTrue(verified["MÜ-2"].fields()["allPrograms"])
-        self.assertIsNone(self.catalog.requirement("İktisat lisans programından mezun olmak veya tecrübeli olmak."))
+        self.assertEqual(("ORTAOGRETIM", "ON_LISANS"), verified["MÜ-3"].levels)
+        self.assertTrue(verified["MÜ-3"].fields()["allPrograms"])
         self.assertIsNone(self.catalog.requirement("Kimya alanında doktora mezunu olmak."))
         self.assertIsNone(self.catalog.requirement("İktisat, Maliye yüksek lisans mezunu olmak."))
 
@@ -58,9 +67,32 @@ class GraduationMatchingTest(unittest.TestCase):
             ["TOPLAM", "Açıklama", "Lisans mezunu olmak."],
         ], columns, 2, continuation=True))
         rules = {position.code: rule for _, position, rule in verified_positions(positions, self.catalog)}
-        self.assertEqual(("3213",), rules["BR01"].programs)
+        self.assertIn("3213", rules["BR01"].programs)
+        self.assertIn("4102", rules["BR01"].programs)
         self.assertNotEqual(rules["BR01"], rules["BR02"])
         self.assertEqual({"BR01", "BR02"}, set(rules))
+
+    def test_bolum_header_table_and_faculty_prose(self):
+        positions = list(table_positions([
+            ["Bölüm", "Başvuru Türü", "Personel Sayısı"],
+            ["İstatistik, İktisat, Maliye, Sosyoloji", "KPSS P3", "1"],
+            ["Grafik Tasarımı, Radyo, Sinema ve Televizyon", "KPSS P3", "1"],
+        ], 2))
+        verified = list(verified_positions(positions, self.catalog))
+        self.assertEqual(2, len(verified))
+        self.assertIn("3223", verified[0][2].programs)
+        self.assertIn("3287", verified[1][2].programs)
+
+        doc_reqs = self.catalog.document_requirements(
+            "III- SINAVA BAŞVURU ŞARTLARI\n"
+            "- Hukuk, Siyasal, İktisat, İşletme, İktisadi ve İdari Bilimler Fakülteleri ile "
+            "en az 4 yıl eğitim veren ve bunlara denkliği yetkili makamlarca kabul edilen "
+            "öğrenim kurumlarından birini bitirmiş olmak,\n"
+            "- KPSSP48 puan türünden en az 70 almış olmak."
+        )
+        self.assertEqual(1, len(doc_reqs))
+        self.assertIn("3209", doc_reqs[0].programs)
+        self.assertIn("3213", doc_reqs[0].programs)
 
     def test_labelled_vertical_table(self):
         positions = list(table_positions([
@@ -85,17 +117,20 @@ class GraduationMatchingTest(unittest.TestCase):
         self.assertEqual(3, len(rules))
         self.assertEqual(3, len({code for code, _, _ in rules}))
 
-    def test_undergraduate_requirements_stay_distinct_from_postgraduate_or_faculty(self):
+    def test_undergraduate_requirements_stay_distinct_from_postgraduate(self):
         rule = self.catalog.requirement("Bilgisayar Mühendisliği lisans mezunu olup, alanında yüksek lisans yapmış olmak.")
         self.assertIn("3124", rule.programs)
         programs = self.catalog.requirement("İktisat, Maliye bölümlerinin herhangi birinden lisans mezunu olmak.")
-        self.assertEqual(2, len(programs.programs))
+        self.assertIn("3213", programs.programs)
+        self.assertIn("3254", programs.programs)
         forest = self.catalog.requirement(
             "Yükseköğrenim kurumlarına bağlı ön lisans programlarından; Ormancılık ve Orman Ürünleri "
             "programlarının birinden mezun olmak."
         )
         self.assertEqual("ON_LISANS", forest.level)
-        self.assertIsNone(self.catalog.requirement("İktisadi ve İdari Bilimler Fakültesi mezunu olmak."))
+        iibf = self.catalog.requirement("İktisadi ve İdari Bilimler Fakültesi mezunu olmak.")
+        self.assertIsNotNone(iibf)
+        self.assertIn("3213", iibf.programs)
         self.assertIsNone(self.catalog.requirement("Bilgisayar Mühendisliği alanında yüksek lisans mezunu olmak."))
 
     def test_scanned_rows_use_their_own_level_and_program_cells(self):
@@ -176,6 +211,68 @@ class GraduationMatchingTest(unittest.TestCase):
         self.assertEqual(0, jobs["job"]["deadline"])
         set_deadlines(jobs, start)
         self.assertEqual(end, jobs["job"]["deadline"])
+
+    def test_flexible_deadlines_and_sbb_range_and_kpss_filter(self):
+        pub = dt.date(2026, 12, 8)
+        s1, e1 = application_times(
+            "Başvurular 08/12/2026-22/12/2026 tarihleri arasında saat 13:00'e kadar yapılacaktır.\n"
+            "Bitiş tarihinde saat 13 :00 da sona erecektir.",
+            TURKEY, pub,
+        )
+        self.assertEqual(dt.datetime(2026, 12, 22, 13, 0, 0, tzinfo=TURKEY).timestamp() * 1000, e1)
+        self.assertLess(s1, e1)
+
+        s2, e2 = application_times(
+            "Başvurular ilanın yayım tarihinden itibaren 15 gün içinde mesai bitimine kadar yapılacaktır.",
+            TURKEY, pub,
+        )
+        self.assertEqual(dt.datetime(2026, 12, 22, 17, 30, 0, tzinfo=TURKEY).timestamp() * 1000, e2)
+        self.assertLess(s2, e2)
+
+        sbb_s, sbb_e = _parse_sbb_range("( 4 Ocak - 8 Ocak )", dt.date(2026, 12, 2), dt.date(2026, 12, 10))
+        self.assertEqual(dt.datetime(2027, 1, 4, 0, 0, 0, tzinfo=TURKEY).timestamp() * 1000, sbb_s)
+        self.assertEqual(dt.datetime(2027, 1, 8, 23, 59, 59, tzinfo=TURKEY).timestamp() * 1000, sbb_e)
+
+        self.assertTrue(is_kpss_notice("SÖZLEŞMELİ PERSONEL ALIM İLANI", "2026 KPSS P3 puanı ile alım yapılacaktır."))
+        self.assertFalse(is_kpss_notice("ÖĞRETİM ÜYESİ ALIM İLANI", "2547 sayılı kanun uyarınca Doçent alınacaktır."))
+
+    def test_kariyer_branch_titles_nbsp_and_equiv_faculty(self):
+        from education import Requirement
+        from portals import _is_hiring_title, _kariyer_title_programs
+
+        nbsp_text = "POZİSYON\u00a0: Destek\nMEZUNİYET\u00a0:\u00a0Ortaöğretim (Lise ve dengi) mezunu olmak."
+        nbsp_reqs = self.catalog.requirements(nbsp_text)
+        self.assertEqual([Requirement("ORTAOGRETIM")], nbsp_reqs)
+
+        title_prog = _kariyer_title_programs("Ziraat Mühendisliği Lisans Programı", self.catalog, "")
+        self.assertEqual("LISANS", title_prog[0].level)
+
+        branch_title = _kariyer_title_programs(
+            "KTU.YRD.5- İktisat, İşletme bölümü mezunları",
+            self.catalog,
+            "en az 4 yıllık lisans eğitimi veren fakültelerin;",
+        )
+        self.assertIn("3213", branch_title[0].programs)
+
+        equiv = self.catalog.document_requirements(
+            "1.2. İktisadi ve idari bilimler, siyasal bilgiler, iktisat, işletme, hukuk fakültelerinden "
+            "veya bunlara denkliği yetkili makamlarca kabul edilmiş yurt içi ve yurt dışındaki "
+            "en az lisans düzeyindeki öğretim kurumlarından mezun olmak."
+        )
+        self.assertIn("3213", equiv[0].programs)
+        self.assertIn("3141", equiv[0].programs)
+
+        prose_equiv = self.catalog.document_requirements(
+            "1) Rekabet uzman yardımcılığı (genel) kadrosu için; iktisat, işletme bölümlerinden "
+            "ya da bunlara denkliği Yükseköğretim Kurulu tarafından kabul edilen öğretim kurumlarından mezun olmak."
+        )
+        self.assertIn("3213", prose_equiv[0].programs)
+
+        _, em_end = application_times("BAŞVURU TARİHİ 24.12.2026 — 14.01.2027", TURKEY)
+        self.assertEqual(dt.datetime(2027, 1, 14, 23, 59, 59, tzinfo=TURKEY).timestamp() * 1000, em_end)
+
+        self.assertFalse(_is_hiring_title("680 Sözleşmeli Personel Alımı Kapsamında Yerleşen Adaylardan İstenilen Belgelere İlişkin Duyuru"))
+        self.assertTrue(_is_hiring_title("Müfettiş Yardımcılığı Giriş Sınavı Duyurusu"))
 
 
 if __name__ == "__main__":

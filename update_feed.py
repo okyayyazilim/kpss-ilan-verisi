@@ -12,7 +12,11 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 from education import Catalog, fold
-from gazette_pdf import Document, Ocr, application_times, verified_positions
+from gazette_pdf import Document, Ocr, application_times, is_kpss_notice, verified_positions
+from portals import (
+    EKPSS, ISKUR, KARIYER, OSYM, SBB,
+    collect_institution_notices, collect_iskur, collect_kariyer, collect_osym_guides, collect_sbb,
+)
 
 
 TURKEY = dt.timezone(dt.timedelta(hours=3))
@@ -25,7 +29,7 @@ GAZETTE_PDF = re.compile(
     r"https://(?:www\.)?resmigazete\.gov\.tr/ilanlar/eskiilanlar/20\d{2}/\d{2}/(20\d{6}-4-\d+\.pdf)"
 )
 CATALOG = Path(__file__).with_name("public_job_programs.json")
-EDUCATION_VERSION = 4
+EDUCATION_VERSION = 6
 LEVELS = {
     "herhangi bir lisans programindan mezun olmak": "LISANS",
     "herhangi bir on lisans programindan mezun olmak": "ON_LISANS",
@@ -107,6 +111,7 @@ def police(today):
             rows = json.loads(rows)
     if not isinstance(rows, list):
         raise ValueError("Polis Akademisi liste biçimi değişti")
+    catalog = Catalog(CATALOG)
     jobs = []
     for row in rows:
         title = row["HaberBaslik"]
@@ -117,8 +122,35 @@ def police(today):
             raise ValueError("Polis Akademisi ilan adresi biçimi değişti")
         day = dt.date.fromisoformat(row["HaberTarihi"][:10])
         if day <= today:
-            jobs.append(make_job(f"police:{int(row['HaberID'])}", POLICE, title,
-                                 f"https://www.pa.edu.tr/duyuru/{slug}", day))
+            address = f"https://www.pa.edu.tr/duyuru/{slug}"
+            body = row.get("HaberIcerik") or ""
+            try:
+                detail_html = fetch(address).decode("utf-8", errors="replace")
+                body = re.sub(r"<[^>]+>", " ", detail_html)
+            except Exception:
+                pass
+            job = make_job(f"police:{int(row['HaberID'])}", POLICE, title, address, day, body)
+            start, end = application_times(body, TURKEY, day)
+            if start and end:
+                job["applicationStart"] = start
+                job["applicationEnd"] = end
+            folded = fold(f"{title} {body[:2500]}")
+            reqs = catalog.document_requirements(body)
+            if not reqs:
+                if "pmyo" in folded:
+                    from education import Requirement
+                    reqs = [Requirement("ORTAOGRETIM")]
+                elif "pomem" in folded and "lisans" in folded:
+                    from education import Requirement
+                    lvls = ("ON_LISANS", "LISANS") if "onlisans" in folded or "on lisans" in folded else ("LISANS",)
+                    reqs = [Requirement(lvls[0], (), lvls)]
+                elif "paem" in folded:
+                    from education import Requirement
+                    reqs = [Requirement("LISANS")]
+            if reqs:
+                job = job | reqs[0].fields()
+            job["kpss"] = is_kpss_notice(title, body) or any(k in folded for k in ("pomem", "pmyo", "paem"))
+            jobs.append(job)
     return jobs, True
 
 
@@ -181,6 +213,11 @@ def gazette_notice(document, day, address, ocr):
         return None
     name = address.rsplit("/", 1)[-1]
     job = make_job(f"rg:{name}", GAZETTE, title, address, day, content)
+    start, end = application_times(content, TURKEY, day)
+    if start and end:
+        job["applicationStart"] = start
+        job["applicationEnd"] = end
+    job["kpss"] = is_kpss_notice(title, content)
     # Each table row supplies its own graduation requirements.
     return job | {"level": "", "allPrograms": False}
 
@@ -225,11 +262,13 @@ def enrichment(job, document, catalog, ocr):
     document.read_images(ocr, document.images)
     text = "\n".join(document.text(index) for index in range(len(document.pages)))
     amended = re.search(r"\b(?:duzeltilmistir|duzeltme ilani|ilan duzeltmesi|ilan iptali)\b", fold(text))
+    kpss = is_kpss_notice(job["title"], text)
     positions = [] if amended else document.positions(ocr)
     rows = list(verified_positions(positions, catalog))
     institution = next((line.strip().rstrip(":") for line in text.splitlines()[:16]
                         if re.search(r"(?:rektörlüğünden|başkanlığından|bakanlığından|müdürlüğünden)\s*:", line, re.I)), "")
-    start, end = application_times(text, TURKEY)
+    published_day = dt.date.fromisoformat(job["day"]) if job.get("day") else None
+    start, end = application_times(text, TURKEY, published_day)
     use_parent = len(positions) == len(rows) == 1 and rows[0][1].method == "table"
     enriched = []
     for key, position, requirement in rows:
@@ -239,11 +278,36 @@ def enrichment(job, document, catalog, ocr):
             "educationPage": position.page,
             "educationMethod": position.method,
             "institution": institution[:180],
+            "kpss": kpss,
             "deadline": 0,
         }
         if start and end:
             row.update(applicationStart=start, applicationEnd=end)
         enriched.append(row)
+    if not enriched and not amended and kpss:
+        doc_reqs = catalog.document_requirements(text)
+        for req in doc_reqs:
+            suffix = "" if len(doc_reqs) == 1 else f":{req.level.lower()}"
+            row = job | req.fields() | {
+                "id": f"{job['id']}{suffix}",
+                "educationPage": 1,
+                "educationMethod": "prose",
+                "institution": institution[:180],
+                "kpss": True,
+                "deadline": 0,
+            }
+            if start and end:
+                row.update(applicationStart=start, applicationEnd=end)
+            enriched.append(row)
+    if not enriched and not amended:
+        updated_parent = dict(job)
+        updated_parent["kpss"] = kpss
+        if institution and not updated_parent.get("institution"):
+            updated_parent["institution"] = institution[:180]
+        if start and end:
+            updated_parent.update(applicationStart=start, applicationEnd=end)
+        enriched.append(updated_parent)
+    verified_count = sum(1 for row in enriched if row.get("allPrograms") or row.get("programs"))
     report = {
         "id": job["id"],
         "state": "read",
@@ -251,12 +315,12 @@ def enrichment(job, document, catalog, ocr):
         "ocrPages": len(document.images),
         "ocrReadablePages": sum(document.has_ocr_text(index) for index in document.images),
         "ocrTablePositions": sum(position.method == "ocr-table" for position in positions),
-        "ocrTableVerified": sum(row["educationMethod"] == "ocr-table" for row in enriched),
+        "ocrTableVerified": sum(row.get("educationMethod") == "ocr-table" for row in enriched),
         "spatialPositions": sum(position.method == "spatial" for position in positions),
-        "spatialVerified": sum(row["educationMethod"] == "spatial" for row in enriched),
+        "spatialVerified": sum(row.get("educationMethod") == "spatial" for row in enriched),
         "positions": len(positions),
-        "verified": len(enriched),
-        "review": ("matched" if enriched else "amendment" if amended else "no_matching_catalog_rule"
+        "verified": verified_count,
+        "review": ("matched" if verified_count else "amendment" if amended else "no_matching_catalog_rule"
                    if positions else "no_position_boundary"),
     }
     unread = any(not document.ocr_pages.get(index) for index in document.images)
@@ -302,32 +366,74 @@ def set_deadlines(jobs, now):
             job["deadline"] = job["applicationEnd"] if now >= job["applicationStart"] else 0
 
 
+def _portal_cache(previous, prefix):
+    grouped = {}
+    for job in previous.get("portalJobs", ()):
+        jid = job.get("id", "")
+        if jid.startswith(prefix):
+            root_id = ":".join(jid.split(":")[:2])
+            grouped.setdefault(root_id, []).append(job)
+    return grouped
+
+
 def update(previous, now, ocr):
     today = now.date()
     checked = set(previous.get("gazetteChecked", ()))
     jobs = {job["id"]: job for job in previous.get("jobs", [])}
     statuses = dict(previous.get("sources", {}))
+    portal_statuses = dict(previous.get("portalSources", {}))
     updated_at = milliseconds(now)
     education_checked = (set(previous.get("gazetteEducationChecked", ()))
                          if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else set())
     documents = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    catalog = Catalog(CATALOG)
+    sbb_cache = _portal_cache(previous, "sbb:") if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else {}
+    iskur_cache = _portal_cache(previous, "iskur:") if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else {}
+    notice_cache = _portal_cache(previous, "notice:") if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else {}
+
+    portal_jobs_map = {}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         tasks = {
-            pool.submit(police, today): POLICE,
-            pool.submit(gazette, today, checked, documents, ocr): GAZETTE,
-            pool.submit(bik, today): BIK,
+            pool.submit(police, today): ("core", POLICE),
+            pool.submit(gazette, today, checked, documents, ocr): ("core", GAZETTE),
+            pool.submit(bik, today): ("core", BIK),
+            pool.submit(collect_sbb, today, TURKEY, catalog, ocr, sbb_cache): ("portal", SBB),
+            pool.submit(collect_kariyer, now, TURKEY, catalog, ocr): ("portal", KARIYER),
+            pool.submit(collect_iskur, today, TURKEY, catalog, ocr, iskur_cache): ("portal", ISKUR),
+            pool.submit(collect_osym_guides, today, TURKEY, CATALOG): ("portal_list", OSYM),
+            pool.submit(collect_institution_notices, today, TURKEY, catalog, ocr, notice_cache): ("portal_list", "Kurum Duyuruları"),
         }
         for future in concurrent.futures.as_completed(tasks):
-            source = tasks[future]
+            kind, source = tasks[future]
             try:
-                fresh, complete = future.result()
-                jobs.update((job["id"], job) for job in fresh)
-                print(f"{source} · {len(fresh)} kayıt")
+                if kind == "core":
+                    fresh, complete = future.result()
+                    jobs.update((job["id"], job) for job in fresh)
+                    print(f"{source} · {len(fresh)} kayıt")
+                    last = updated_at if complete else statuses.get(source, {}).get("lastSuccess", 0)
+                    statuses[source] = {"lastSuccess": last, "issue": not complete}
+                elif kind == "portal":
+                    fresh, complete = future.result()
+                    for job in fresh:
+                        portal_jobs_map[job["id"]] = job
+                    print(f"{source} · {len(fresh)} kayıt")
+                    last = updated_at if complete else portal_statuses.get(source, {}).get("lastSuccess", 0)
+                    portal_statuses[source] = {"lastSuccess": last, "issue": not complete}
+                else:
+                    fresh = future.result()
+                    for job in fresh:
+                        portal_jobs_map[job["id"]] = job
+                    print(f"{source} · {len(fresh)} kayıt")
             except Exception as error:
                 print(f"{source} · {error}")
-                complete = False
-            last = updated_at if complete else statuses.get(source, {}).get("lastSuccess", 0)
-            statuses[source] = {"lastSuccess": last, "issue": not complete}
+                if kind == "core":
+                    last = statuses.get(source, {}).get("lastSuccess", 0)
+                    statuses[source] = {"lastSuccess": last, "issue": True}
+                elif kind == "portal":
+                    last = portal_statuses.get(source, {}).get("lastSuccess", 0)
+                    portal_statuses[source] = {"lastSuccess": last, "issue": True}
+
     retention = (today - dt.timedelta(days=60)).isoformat()
     # Avoid downloading expired notices from old feeds and keep only the recent cache.
     jobs = {key: job for key, job in jobs.items() if job["day"] >= retention or job["deadline"] >= updated_at}
@@ -340,13 +446,18 @@ def update(previous, now, ocr):
         statuses[GAZETTE] = {"lastSuccess": previous_gazette.get("lastSuccess", 0), "issue": True}
     print(f"{GAZETTE} · {len(report)} PDF'de {sum(row.get('verified', 0) for row in report)} doğrulanmış kadro")
     set_deadlines(jobs, updated_at)
+    set_deadlines(portal_jobs_map, updated_at)
     active = [job for job in jobs.values() if job["deadline"] >= updated_at or
               (not job["deadline"] and job["day"] >= retention)]
+    active_portals = [job for job in portal_jobs_map.values() if job["deadline"] >= updated_at or
+                      (not job["deadline"] and job["day"] >= retention)]
     cutoff = (today - dt.timedelta(days=3)).strftime("%Y%m%d")
     return {
         "version": 1, "updatedAt": updated_at,
         "sources": statuses,
-        "jobs": sorted(active, key=lambda job: (job["day"], job["id"]), reverse=True)[:2000],
+        "portalSources": portal_statuses,
+        "jobs": sorted(active, key=lambda job: (job["day"], job["id"]), reverse=True)[:1200],
+        "portalJobs": sorted(active_portals, key=lambda job: (job["day"], job["id"]), reverse=True)[:1200],
         "gazetteChecked": sorted(name for name in checked if name[:8] >= cutoff),
         "gazetteEducationChecked": sorted(name for name in education_checked if name[:8] >= retention.replace("-", "")),
         "gazetteEducationVersion": EDUCATION_VERSION,
@@ -355,6 +466,19 @@ def update(previous, now, ocr):
 
 def write_feed(file, data):
     pending = file.with_suffix(".tmp")
+    # Trim excess non-KPSS/undated portal or archive items only if payload exceeds Android's 1 MB budget.
+    for _ in range(5):
+        payload = (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(payload) <= 980_000 and len(data["jobs"]) <= 2000:
+            break
+        if data.get("portalJobs") and len(data["portalJobs"]) > 200:
+            data = dict(data)
+            data["portalJobs"] = data["portalJobs"][: max(200, int(len(data["portalJobs"]) * 0.75))]
+        elif len(data["jobs"]) > 200:
+            data = dict(data)
+            data["jobs"] = data["jobs"][: max(200, int(len(data["jobs"]) * 0.75))]
+        else:
+            break
     payload = (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     if len(payload) > 1_000_000 or len(data["jobs"]) > 2000:
         raise ValueError("İlan akışı Android uygulamasının boyut sınırını aşıyor")

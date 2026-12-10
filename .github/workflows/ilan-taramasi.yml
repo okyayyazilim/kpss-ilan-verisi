@@ -2,13 +2,13 @@ name: Kamu ilanlarını güncelle
 
 on:
   schedule:
-    - cron: '17 9 * * *'
-      timezone: Europe/Istanbul
+    - cron: '17 */2 * * *'
   workflow_dispatch:
   push:
     branches: [main]
     paths:
       - update_feed.py
+      - portals.py
       - education.py
       - gazette_pdf.py
       - raster_table.py
@@ -57,5 +57,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- ilanlar.json
+          git diff --cached --quiet; if ($LASTEXITCODE -eq 0) { exit 0 }
           git commit -m 'Günlük kamu ilanı akışını güncelle'
+          git pull --rebase -X theirs origin main
           git push origin HEAD:main
