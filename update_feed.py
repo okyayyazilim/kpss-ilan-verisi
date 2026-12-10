@@ -362,13 +362,30 @@ def enrichment(job, document, catalog, ocr, llm=None):
     return enriched, report
 
 
-def enrich_gazette(jobs, checked, ocr, documents, pdfs=None, llm=None):
+def enrich_gazette(jobs, checked, ocr, documents, pdfs=None, llm=None, recent_cutoff=""):
     catalog = Catalog(CATALOG)
     inputs = []
-    for job in jobs.values():
+    seen_names = set()
+    for job in sorted(jobs.values(), key=lambda j: (j.get("day", ""), j.get("id", "")), reverse=True):
         match = GAZETTE_PDF.fullmatch(job["url"])
-        if match and job["source"] == GAZETTE and job["id"] == f"rg:{match[1]}" and match[1] not in checked:
-            inputs.append((job, match[1]))
+        if not match or job["source"] != GAZETTE or job["id"] != f"rg:{match[1]}":
+            continue
+        name = match[1]
+        if name in seen_names:
+            continue
+        if name not in checked:
+            seen_names.add(name)
+            inputs.append((job, name))
+        elif (
+            llm is not None and llm.enabled
+            and job.get("kpss", True)
+            and not (job.get("allPrograms") or job.get("programs"))
+            and job["id"] not in llm.checked
+            and (not recent_cutoff or job.get("day", "") >= recent_cutoff)
+            and len([x for x in inputs if x[1] in checked]) < llm.max_calls
+        ):
+            seen_names.add(name)
+            inputs.append((job, name))
 
     def process(job, name):
         document = documents.pop(name, None)
@@ -411,6 +428,7 @@ def _portal_cache(previous, prefix):
 
 def update(previous, now, ocr):
     today = now.date()
+    retention = (today - dt.timedelta(days=60)).isoformat()
     checked = set(previous.get("gazetteChecked", ()))
     jobs = {job["id"]: job for job in previous.get("jobs", [])}
     statuses = dict(previous.get("sources", {}))
@@ -431,7 +449,11 @@ def update(previous, now, ocr):
     notice_cache = _portal_cache(previous, "notice:") if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else {}
     llm = LlmExtractor(already_checked=previous.get("llmChecked", ()))
 
-    portal_jobs_map = {}
+    portal_jobs_map = {
+        job["id"]: job
+        for job in previous.get("portalJobs", ())
+        if job.get("day", "") >= retention or job.get("deadline", 0) >= updated_at
+    }
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         tasks = {
@@ -455,6 +477,8 @@ def update(previous, now, ocr):
                     statuses[source] = {"lastSuccess": last, "issue": not complete}
                 elif kind == "portal":
                     fresh, complete = future.result()
+                    if complete:
+                        portal_jobs_map = {k: v for k, v in portal_jobs_map.items() if v.get("source") != source}
                     for job in fresh:
                         portal_jobs_map[job["id"]] = job
                     print(f"{source} · {len(fresh)} kayıt")
@@ -462,6 +486,14 @@ def update(previous, now, ocr):
                     portal_statuses[source] = {"lastSuccess": last, "issue": not complete}
                 else:
                     fresh = future.result()
+                    if source == OSYM and fresh:
+                        portal_jobs_map = {k: v for k, v in portal_jobs_map.items() if not v.get("id", "").startswith(("osym:", "ekpss:"))}
+                    elif source == "Kurum Duyuruları":
+                        fresh_sources = {j.get("source") for j in fresh}
+                        portal_jobs_map = {
+                            k: v for k, v in portal_jobs_map.items()
+                            if not (v.get("id", "").startswith("notice:") and v.get("source") in fresh_sources)
+                        }
                     for job in fresh:
                         portal_jobs_map[job["id"]] = job
                     print(f"{source} · {len(fresh)} kayıt")
@@ -474,10 +506,10 @@ def update(previous, now, ocr):
                     last = portal_statuses.get(source, {}).get("lastSuccess", 0)
                     portal_statuses[source] = {"lastSuccess": last, "issue": True}
 
-    retention = (today - dt.timedelta(days=60)).isoformat()
     # Avoid downloading expired notices from old feeds and keep only the recent cache.
     jobs = {key: job for key, job in jobs.items() if job["day"] >= retention or job["deadline"] >= updated_at}
-    report = enrich_gazette(jobs, education_checked, ocr, documents, llm=llm)
+    llm_recent_cutoff = (today - dt.timedelta(days=14)).isoformat()
+    report = enrich_gazette(jobs, education_checked, ocr, documents, llm=llm, recent_cutoff=llm_recent_cutoff)
     if llm.calls:
         note = f" ({llm.disabled_reason})" if llm.disabled_reason else ""
         print(f"Gemini LLM yedek · {llm.calls} çağrı{note}")

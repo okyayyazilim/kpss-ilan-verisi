@@ -367,6 +367,92 @@ class GraduationMatchingTest(unittest.TestCase):
         self.assertFalse(bad_llm.enabled)
         self.assertEqual("HTTP 403", bad_llm.disabled_reason)
 
+    def test_portal_retention_on_error_and_llm_recheck_unresolved_gazette(self):
+        from unittest import mock
+        import update_feed
+        from llm_extract import LlmExtractor
+
+        now = dt.datetime(2026, 12, 11, 10, 0, tzinfo=TURKEY)
+        future_ms = int((now + dt.timedelta(days=5)).timestamp() * 1000)
+        previous = {
+            "gazetteEducationVersion": update_feed.EDUCATION_VERSION,
+            "gazetteChecked": ["20261211"],
+            "gazetteEducationChecked": ["20261210-4-1.pdf"],
+            "jobs": [{
+                "id": "rg:20261210-4-1.pdf",
+                "source": update_feed.GAZETTE,
+                "title": "Sözleşmeli Personel Alım İlanı",
+                "url": "https://www.resmigazete.gov.tr/ilanlar/eskiilanlar/2026/12/20261210-4-1.pdf",
+                "day": "2026-12-10",
+                "deadline": future_ms,
+                "applicationStart": future_ms - 86_400_000,
+                "applicationEnd": future_ms,
+                "kpss": True,
+                "allPrograms": False,
+                "programs": [],
+            }],
+            "portalJobs": [{
+                "id": "sbb:keep1",
+                "source": "SBB Kamu İlan",
+                "title": "Korunan SBB İlanı",
+                "url": "https://kamuilan.sbb.gov.tr/ilanDetay.aspx?kod=1",
+                "day": "2026-12-10",
+                "deadline": future_ms,
+                "kpss": True,
+                "allPrograms": True,
+            }],
+            "sources": {},
+            "portalSources": {},
+        }
+
+        class FakeDoc:
+            pages = ["Kurumumuza Bilgisayar Mühendisliği mezunu KPSS P3 puanı ile personel alınacaktır."]
+            images = []
+            ocr_pages = {}
+            def text(self, idx): return self.pages[idx]
+            def positions(self, ocr=None): return []
+            def read_images(self, ocr, indexes): pass
+            def has_ocr_text(self, idx): return False
+
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("403 geo blocked")
+
+        fake_llm = LlmExtractor(
+            api_key="ok",
+            max_calls=5,
+            transport=lambda _: {
+                "kpss": True,
+                "applicationEnd": "",
+                "roles": [{
+                    "title": "Mühendis",
+                    "levels": ["LISANS"],
+                    "allPrograms": False,
+                    "programNames": ["Bilgisayar Mühendisliği"],
+                    "evidence": "Bilgisayar Mühendisliği mezunu KPSS P3 puanı ile personel alınacaktır",
+                }],
+            },
+        )
+        with (
+            mock.patch.object(update_feed, "police", return_value=([], True)),
+            mock.patch.object(update_feed, "gazette", return_value=([], True)),
+            mock.patch.object(update_feed, "bik", return_value=([], True)),
+            mock.patch.object(update_feed, "collect_sbb", side_effect=fail),
+            mock.patch.object(update_feed, "collect_kariyer", side_effect=fail),
+            mock.patch.object(update_feed, "collect_iskur", side_effect=fail),
+            mock.patch.object(update_feed, "collect_osym_guides", return_value=[]),
+            mock.patch.object(update_feed, "collect_institution_notices", return_value=[]),
+            mock.patch.object(update_feed, "LlmExtractor", return_value=fake_llm),
+            mock.patch.object(update_feed, "fetch", return_value=b"%PDF-fake"),
+            mock.patch.object(update_feed, "Document", return_value=FakeDoc()),
+        ):
+            out = update_feed.update(previous, now, ocr=None)
+
+        self.assertEqual(1, len(out["portalJobs"]))
+        self.assertEqual("sbb:keep1", out["portalJobs"][0]["id"])
+        self.assertEqual("llm", out["jobs"][0].get("educationMethod"))
+        self.assertIn("3124", out["jobs"][0]["programs"])
+        self.assertIn("rg:20261210-4-1.pdf", out["llmChecked"])
+
 
 if __name__ == "__main__":
     unittest.main()

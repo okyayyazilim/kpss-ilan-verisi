@@ -47,7 +47,7 @@ def fetch_url(address, maximum=8_000_000, method="GET", body=None, headers=None,
     cmd = [
         _curl_bin(), "--fail", "--silent", "--show-error", "--location",
         "--proto", "=https", "--http1.1",
-        "--connect-timeout", "10", "--max-time", "25", "--retry", "1", "--retry-max-time", "35",
+        "--connect-timeout", "20", "--max-time", "45", "--retry", "2", "--retry-max-time", "65",
         "--max-filesize", str(maximum),
         "--user-agent", "KPSSSayaci (Kamu Ilanlari)",
     ]
@@ -62,7 +62,7 @@ def fetch_url(address, maximum=8_000_000, method="GET", body=None, headers=None,
     if body is not None:
         cmd.extend(["--data-raw", body])
     cmd.append(address)
-    result = subprocess.run(cmd, capture_output=True, timeout=50, check=False)
+    result = subprocess.run(cmd, capture_output=True, timeout=80, check=False)
     if result.returncode != 0:
         raise ValueError(result.stderr.decode(errors="replace").strip()[:240])
     if not 0 < len(result.stdout) <= maximum:
@@ -259,7 +259,10 @@ def collect_sbb(today, timezone, catalog, ocr, cache, llm=None):
                 now_ms = int(dt.datetime.now(timezone).timestamp() * 1000)
                 if end and end < now_ms:
                     continue
-                if sid in cache:
+                if sid in cache and (
+                    llm is None or not llm.enabled or sid in llm.checked
+                    or any(r.get("allPrograms") or r.get("programs") or not r.get("kpss", True) for r in cache[sid])
+                ):
                     # Refresh URL so the Android app receives the current session link if opened.
                     for cached_row in cache[sid]:
                         jobs.append(cached_row | {"url": url})
@@ -532,7 +535,10 @@ def collect_iskur(today, timezone, catalog, ocr, cache, llm=None):
             attachment = urljoin(city_url, link_m.group(1)) if link_m else ""
             address = attachment if is_official_url(attachment) else city_url
             jid = f"iskur:{stable_id(city, title, attachment, end_dt.date().isoformat())}"
-            if jid in cache:
+            if jid in cache and (
+                llm is None or not llm.enabled or jid in llm.checked
+                or any(r.get("allPrograms") or r.get("programs") or not r.get("kpss", True) for r in cache[jid])
+            ):
                 city_jobs.extend(cache[jid])
                 continue
             base = {
@@ -816,7 +822,10 @@ def collect_institution_notices(today, timezone, catalog, ocr, cache, llm=None):
             if len(seen_urls) > 12:
                 break
             nid = f"notice:{stable_id(url)}"
-            if nid in cache:
+            if nid in cache and (
+                llm is None or not llm.enabled or nid in llm.checked
+                or any(r.get("allPrograms") or r.get("programs") or not r.get("kpss", True) for r in cache[nid])
+            ):
                 jobs.extend(cache[nid])
                 continue
             try:
