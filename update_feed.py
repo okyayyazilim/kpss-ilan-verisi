@@ -25,6 +25,7 @@ GAZETTE_PDF = re.compile(
     r"https://(?:www\.)?resmigazete\.gov\.tr/ilanlar/eskiilanlar/20\d{2}/\d{2}/(20\d{6}-4-\d+\.pdf)"
 )
 CATALOG = Path(__file__).with_name("public_job_programs.json")
+EDUCATION_VERSION = 2
 LEVELS = {
     "herhangi bir lisans programindan mezun olmak": "LISANS",
     "herhangi bir on lisans programindan mezun olmak": "ON_LISANS",
@@ -251,6 +252,8 @@ def enrichment(job, document, catalog, ocr):
         "ocrReadablePages": sum(document.has_ocr_text(index) for index in document.images),
         "positions": len(positions),
         "verified": len(enriched),
+        "review": ("matched" if enriched else "amendment" if amended else "no_matching_catalog_rule"
+                   if positions else "no_position_boundary"),
     }
     unread = any(not document.ocr_pages.get(index) for index in document.images)
     if unread:
@@ -301,7 +304,8 @@ def update(previous, now, ocr):
     jobs = {job["id"]: job for job in previous.get("jobs", [])}
     statuses = dict(previous.get("sources", {}))
     updated_at = milliseconds(now)
-    education_checked = set(previous.get("gazetteEducationChecked", ()))
+    education_checked = (set(previous.get("gazetteEducationChecked", ()))
+                         if previous.get("gazetteEducationVersion") == EDUCATION_VERSION else set())
     documents = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         tasks = {
@@ -341,6 +345,7 @@ def update(previous, now, ocr):
         "jobs": sorted(active, key=lambda job: (job["day"], job["id"]), reverse=True)[:2000],
         "gazetteChecked": sorted(name for name in checked if name[:8] >= cutoff),
         "gazetteEducationChecked": sorted(name for name in education_checked if name[:8] >= retention.replace("-", "")),
+        "gazetteEducationVersion": EDUCATION_VERSION,
     }
 
 
@@ -369,7 +374,11 @@ def main():
             checked = set()
             report = enrich_gazette(jobs, checked, ocr, {}, args.replay_pdfs)
             set_deadlines(jobs, previous["updatedAt"])
-            data = previous | {"jobs": list(jobs.values()), "gazetteEducationChecked": sorted(checked)}
+            data = previous | {
+                "jobs": list(jobs.values()),
+                "gazetteEducationChecked": sorted(checked),
+                "gazetteEducationVersion": EDUCATION_VERSION,
+            }
             if args.report:
                 args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(f"{len(report)} PDF · {sum(row.get('verified', 0) for row in report)} doğrulanmış kadro")

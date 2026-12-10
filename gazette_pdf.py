@@ -22,23 +22,34 @@ from education import fold
 PDFIUM_LOCK = threading.Lock()
 POSITION_HEADERS = {
     "unvan", "unvani", "kadro unvani", "pozisyon unvani", "kadro", "pozisyon",
-    "kadro pozisyon unvani", "kadro unvan",
+    "kadro pozisyon unvani", "kadro unvan", "pozisyon adi", "pozisyonu", "kadro adi",
 }
 CONDITION_HEADERS = {
     "niteligi", "nitelikler", "nitelikleri", "aranan nitelikler", "aranilan nitelikler", "ogrenim sarti",
     "ozel sartlar", "aranan ozel sartlar", "basvuru sartlari", "aciklama", "aciklamalar", "mezuniyet sarti",
+    "aranilan nitelikler gorev tanimi", "aranan nitelikler gorev tanimi", "ogrenim dallari ve ozel sartlar",
+    "ilan sarti", "ilan sartlari", "ozel kosullar", "nitelik ve ozel sartlar", "ozel nitelikler",
 }
 CODE_HEADERS = {
     "sira no", "sira", "ilan no", "ilan numarasi", "ilan kodu", "pozisyon kodu", "kadro kodu", "kadro no",
+    "unvan kodu", "ilan sira no", "ilan detay no", "s no", "sno",
 }
+SUBJECT_HEADERS = {"bolum", "bolumu", "bolum anabilim dali program", "bolum ana bilim dali program", "program"}
+POSITION_CODE = re.compile(r"[A-ZÇĞİÖŞÜ]{0,8}[- ./]?\d{1,8}(?:[./-]\d{1,8}){0,2}", re.I)
 ROLE_LINE = re.compile(
     r"(?m)^\s*(?P<code>[A-ZÇĞİÖŞÜ]{1,8}[ -]?\d{1,4})\s*[-–:.)]\s*(?P<title>[^\n]{4,140})"
 )
 ROLE_TITLE = re.compile(
-    r"\b(?:muhendis|memur(?:u)?|tekniker|teknisyen|personel(?:i)?|hemsire|veteriner|avukat|zabita|"
-    r"gorevlisi|uzman|psikolog|diyetisyen|sehir plancisi|istatistikci)\b"
+    r"\b(?:muhendis(?:i)?|memur(?:u)?|tekniker(?:i)?|teknisyen(?:i)?|personel(?:i)?|hemsire|veteriner|avukat|zabita|isci|"
+    r"gorevlisi|uzman|psikolog|diyetisyen|sehir plancisi|istatistikci|ogretim uyesi|ars gor|ogr gor|"
+    r"profesor|docent|laborant|tabibi|eczaci|fizyoterapist|isletmeni|ebe|biolog|biyolog)\b"
 )
 TEXT_BULLET = re.compile(r"(?m)^[ \t]*(?:[a-zçğıöşü][.)-]|[-•–])", re.IGNORECASE)
+SECTION_HEADING = re.compile(
+    r"(?im)^[ \t]*(?:(?P<section>[^\r\n:]{4,90})\s+teşkilatında\s+istihdam\s+edilecek\s+pozisyonlar"
+    r"|(?P<role>[^\r\n:]{4,100})\s+pozisyonu\s+için)[ \t]*:[ \t]*$"
+)
+FIRST_REQUIREMENT = re.compile(r"(?ms)^\s*a[.)][ \t]*(.+?)(?=^[ \t]*b[.)][ \t]*)")
 PAGE_LIMIT = 60
 MIN_OCR_CONFIDENCE = 80
 
@@ -50,6 +61,14 @@ class Position:
     conditions: str
     page: int
     method: str
+
+
+@dataclass(frozen=True)
+class Columns:
+    title: int
+    conditions: int
+    code: int | None
+    subject: int | None
 
 
 def image_content(resources, depth=0):
@@ -140,34 +159,106 @@ class Document:
 
     def positions(self):
         positions = []
+        previous = []
+        section = ""
         with pdfplumber.open(io.BytesIO(self.raw)) as tables:
-            for index, text in enumerate(self.pages):
-                if index not in self.images and re.search(r"\b(?:unvan[ıi]?|nitelik\w*|pozisyon)\b", text, re.I):
-                    for cells in tables.pages[index].extract_tables():
-                        positions.extend(table_positions(cells, index + 1))
+            for index in range(len(self.pages)):
+                page, layouts = index + 1, []
+                if index not in self.images:
+                    for table in tables.pages[index].find_tables():
+                        cells = table.extract()
+                        edges = tuple(column.bbox[0] for column in table.columns) + (table.bbox[2],)
+                        header = table_header(cells)
+                        if header:
+                            first, columns = header
+                            positions.extend(column_positions(cells[first + 1:], columns, page))
+                            layouts.append((edges, columns))
+                        else:
+                            positions.extend(labelled_table(cells, page))
+                            columns = next((columns for old_edges, columns in previous
+                                            if len(edges) == len(old_edges)
+                                            and max(abs(a - b) for a, b in zip(edges, old_edges)) <= 4), None)
+                            if columns and table.bbox[1] < 180:
+                                recovered = list(column_positions(cells, columns, page, continuation=True))
+                                if recovered:
+                                    positions.extend(recovered)
+                                    layouts.append((edges, columns))
+                previous = layouts
                 source = self.text(index)
                 method = "ocr" if self.has_ocr_text(index) else "text"
                 positions.extend(labelled_positions(source, index + 1, method))
+                positions_for_section, section = scoped_positions(source, index + 1, method, section)
+                positions.extend(positions_for_section)
         return positions
 
 
-def table_positions(cells, page):
+def table_header(cells):
     for index, row in enumerate(cells):
         headers = [fold(cell or "") for cell in row]
         title_columns = [column for column, name in enumerate(headers) if name in POSITION_HEADERS]
         condition_columns = [column for column, name in enumerate(headers) if name in CONDITION_HEADERS]
         if len(title_columns) != 1 or len(condition_columns) != 1:
             continue
-        code_column = next((column for column, name in enumerate(headers) if name in CODE_HEADERS), None)
-        title_column, condition_column = title_columns[0], condition_columns[0]
-        for data in cells[index + 1:]:
-            title = " ".join((data[title_column] or "").split())
-            conditions = data[condition_column]
-            if not title or not conditions:
-                continue
-            code = " ".join((data[code_column] or "").split()) if code_column is not None else ""
-            yield Position(code, title, conditions, page, "table")
+        code = next((column for column, name in enumerate(headers) if name in CODE_HEADERS), None)
+        subject = next((column for column, name in enumerate(headers) if name in SUBJECT_HEADERS), None)
+        return index, Columns(title_columns[0], condition_columns[0], code, subject)
+    return None
+
+
+def column_positions(cells, columns, page, continuation=False, method="table"):
+    current = None
+    for data in cells:
+        title = " ".join((data[columns.title] or "").split())
+        conditions = data[columns.conditions] or ""
+        code = re.sub(r"\s+", "", data[columns.code] or "") if columns.code is not None else ""
+        if not title:
+            # A vertically merged title/code cell may have additional lines within its own row.
+            if current and conditions and data[columns.title] is None and (
+                columns.code is None or data[columns.code] is None
+            ):
+                current = Position(current.code, current.title, current.conditions + "\n" + conditions, page, method)
+            elif code and current:
+                yield current
+                current = None
+            continue
+        if current:
+            yield current
+            current = None
+        subject = " ".join((data[columns.subject] or "").split()) if columns.subject is not None else ""
+        if continuation and (not ROLE_TITLE.search(fold(title)) or not (
+            POSITION_CODE.fullmatch(code) if columns.code is not None else subject and conditions
+        )):
+            continue
+        if not code and subject and fold(subject) != fold(title):
+            title = f"{title} · {subject}"
+        current = Position(code, title, conditions, page, method)
+    if current:
+        yield current
+
+
+def labelled_table(cells, page):
+    if len(cells) < 3 or not cells[0][0] or not cells[1][0]:
         return
+    title = " ".join(cells[0][0].split())
+    if not ROLE_TITLE.search(fold(title)) or fold(cells[1][0]) != "nitelik ve ozel sartlar":
+        return
+    conditions = []
+    for row in cells[2:]:
+        if any(row[1:]):
+            break
+        if row[0]:
+            conditions.append(row[0])
+    if conditions:
+        yield Position("", title, "\n".join(conditions), page, "table")
+
+
+def table_positions(cells, page):
+    header = table_header(cells)
+    if header:
+        first, columns = header
+        yield from column_positions(cells[first + 1:], columns, page)
+    else:
+        yield from labelled_table(cells, page)
 
 
 def labelled_positions(text, page, method):
@@ -180,6 +271,24 @@ def labelled_positions(text, page, method):
         body = text[heading.end():end].strip()
         if TEXT_BULLET.match(body):
             yield Position(heading["code"], title, body, page, method)
+
+
+def scoped_positions(text, page, method, section):
+    positions = []
+    headings = list(SECTION_HEADING.finditer(text))
+    for index, heading in enumerate(headings):
+        if heading["section"]:
+            section = heading["section"].strip()
+            continue
+        title = heading["role"].strip()
+        if not ROLE_TITLE.search(fold(title)):
+            continue
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        condition = FIRST_REQUIREMENT.match(text[heading.end():end])
+        if condition:
+            identity = f"{section} {title}" if section else title
+            positions.append(Position(identity, title, condition[1], page, method))
+    return positions, section
 
 
 def verified_positions(positions, catalog):

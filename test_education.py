@@ -2,7 +2,10 @@ import datetime as dt
 import unittest
 
 from education import Catalog
-from gazette_pdf import application_times, labelled_positions, table_positions, verified_positions
+from gazette_pdf import (
+    application_times, column_positions, labelled_positions, scoped_positions,
+    table_header, table_positions, verified_positions,
+)
 from update_feed import CATALOG, TURKEY, set_deadlines
 
 
@@ -42,6 +45,55 @@ class GraduationMatchingTest(unittest.TestCase):
             "MÜ-1- MÜHENDİS\na-Bilgisayar Mühendisliği lisans programından mezun olmak.", 2, "text"
         ))
         self.assertEqual([], list(verified_positions(positions, self.catalog)))
+
+    def test_continuation_uses_the_previous_header_and_keeps_codes_distinct(self):
+        _, columns = table_header([["ÜNVAN KODU", "UNVANI", "ARANILAN NİTELİKLER/GÖREV TANIMI"]])
+        positions = list(column_positions([
+            ["BR01", "Büro Personeli", "İktisat lisans programından mezun"],
+            [None, None, "olmak."],
+            ["BR02", "Büro Personeli", "Maliye lisans programından mezun olmak."],
+            ["TOPLAM", "Açıklama", "Lisans mezunu olmak."],
+        ], columns, 2, continuation=True))
+        rules = {position.code: rule for _, position, rule in verified_positions(positions, self.catalog)}
+        self.assertEqual(("3213",), rules["BR01"].programs)
+        self.assertNotEqual(rules["BR01"], rules["BR02"])
+        self.assertEqual({"BR01", "BR02"}, set(rules))
+
+    def test_labelled_vertical_table(self):
+        positions = list(table_positions([
+            ["İNŞAAT MÜHENDİSİ", None], ["Nitelik ve Özel Şartlar:", None],
+            ["İnşaat Mühendisliği lisans programından mezun olmak.", None],
+            ["Birimi", "Kişi"], ["Genel Müdürlük", "1"],
+        ], 4))
+        self.assertEqual(1, len(list(verified_positions(positions, self.catalog))))
+
+    def test_ocr_scope_carries_location_across_pages(self):
+        page_one = ("GENEL MÜDÜRLÜK MERKEZ (ANKARA) TEŞKİLATINDA İSTİHDAM EDİLECEK POZİSYONLAR:\n"
+                    "Destek Personeli (Şoför) Pozisyonu İçin:\n"
+                    "a) Herhangi bir ortaöğretim kurumundan mezun olmak.\nb) KPSS puanı almak.\n")
+        page_two = ("Destek Personeli (Aşçı) Pozisyonu İçin:\n"
+                    "a) Herhangi bir ortaöğretim kurumundan mezun olmak.\nb) KPSS puanı almak.\n"
+                    "GENEL MÜDÜRLÜK TAŞRA TEŞKİLATINDA İSTİHDAM EDİLECEK POZİSYONLAR:\n"
+                    "Destek Personeli (Şoför) Pozisyonu İçin:\n"
+                    "a) Herhangi bir ortaöğretim kurumundan mezun olmak.\nb) KPSS puanı almak.")
+        first, scope = scoped_positions(page_one, 1, "ocr", "")
+        second, _ = scoped_positions(page_two, 2, "ocr", scope)
+        rules = list(verified_positions(first + second, self.catalog))
+        self.assertEqual(3, len(rules))
+        self.assertEqual(3, len({code for code, _, _ in rules}))
+
+    def test_undergraduate_requirements_stay_distinct_from_postgraduate_or_faculty(self):
+        rule = self.catalog.requirement("Bilgisayar Mühendisliği lisans mezunu olup, alanında yüksek lisans yapmış olmak.")
+        self.assertIn("3124", rule.programs)
+        programs = self.catalog.requirement("İktisat, Maliye bölümlerinin herhangi birinden lisans mezunu olmak.")
+        self.assertEqual(2, len(programs.programs))
+        forest = self.catalog.requirement(
+            "Yükseköğrenim kurumlarına bağlı ön lisans programlarından; Ormancılık ve Orman Ürünleri "
+            "programlarının birinden mezun olmak."
+        )
+        self.assertEqual("ON_LISANS", forest.level)
+        self.assertIsNone(self.catalog.requirement("İktisadi ve İdari Bilimler Fakültesi mezunu olmak."))
+        self.assertIsNone(self.catalog.requirement("Bilgisayar Mühendisliği alanında yüksek lisans mezunu olmak."))
 
     def test_deadline_activates_when_applications_open(self):
         start, end = application_times(
