@@ -13,7 +13,7 @@ import urllib.request
 from education import LEVEL_ORDER, Requirement, extract_conditions, fold
 
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 ENDPOINT_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 RESPONSE_SCHEMA = {
@@ -247,7 +247,7 @@ class LlmExtractor:
             "generationConfig": {
                 "temperature": 0.1,
                 "maxOutputTokens": 2048,
-                "thinkingConfig": {"thinkingBudget": 0},
+                "thinkingConfig": {"thinkingLevel": "MINIMAL", "includeThoughts": False},
                 "responseMimeType": "application/json",
                 "responseSchema": RESPONSE_SCHEMA,
             },
@@ -297,7 +297,7 @@ class LlmExtractor:
                     return verified
                 except urllib.error.HTTPError as err:
                     summary = _http_error_summary(err)
-                    if err.code in (400, 401, 403):
+                    if err.code in (400, 401, 403, 404):
                         with self.lock:
                             self.disabled_reason = summary
                             self.last_error = summary
